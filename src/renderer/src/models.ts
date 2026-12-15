@@ -31,6 +31,7 @@ interface ModelsState {
   showAll: boolean
   options: Record<string, { providers: ProviderModels[]; model: string; provider: string } | undefined>
   loading: Record<string, boolean>
+  errors: Record<string, string | undefined>
   favorites: string[]
   presets: Record<string, { fast?: boolean; effort?: string }>
 }
@@ -44,7 +45,7 @@ const readShowAll = () => {
   }
 }
 
-let ms: ModelsState = { showAll: readShowAll(), options: {}, loading: {}, favorites: [], presets: {} }
+let ms: ModelsState = { showAll: readShowAll(), options: {}, loading: {}, errors: {}, favorites: [], presets: {} }
 const subs = new Set<() => void>()
 const setMs = (p: Partial<ModelsState>) => {
   ms = { ...ms, ...p }
@@ -74,25 +75,51 @@ async function loadPrefs() {
   setMs({ favorites: p.favorites ?? [], presets: p.presets ?? {} })
 }
 
-/** Fetch the bot's model inventory (refresh=true re-reads provider catalogues). */
-export async function loadModelOptions(botId: string, sessionId?: string) {
+const MODEL_LOAD_TIMEOUT_MS = 20_000
+const MODEL_CACHE_MS = 60_000
+const modelLoads = new Map<string, { key: string }>()
+const modelFetched = new Map<string, { key: string; at: number }>()
+
+/** Keep a recent inventory visible on reopen; bound even a stalled IPC / gateway bootstrap. */
+export async function loadModelOptions(botId: string, sessionId?: string, force = false) {
   void loadPrefs()
-  if (ms.loading[botId]) return
-  setMs({ loading: { ...ms.loading, [botId]: true } })
+  const key = JSON.stringify([sessionId ?? '', ms.showAll])
+  if (modelLoads.get(botId)?.key === key) return
+  const fetched = modelFetched.get(botId)
+  if (!force && ms.options[botId] && fetched?.key === key && Date.now() - fetched.at < MODEL_CACHE_MS) return
+  const load = { key }
+  modelLoads.set(botId, load)
+  setMs({ loading: { ...ms.loading, [botId]: true }, errors: { ...ms.errors, [botId]: undefined } })
+  let timer: ReturnType<typeof setTimeout> | undefined
   try {
     // explicit_only: only providers you configured yourself, not ones visible via ambient credentials.
-    const r = await hermes.request<any>(botId, 'model.options', {
-      ...(sessionId ? { session_id: sessionId } : {}),
-      explicit_only: !ms.showAll
-    })
+    const r = await Promise.race([
+      hermes.request<any>(botId, 'model.options', {
+        ...(sessionId ? { session_id: sessionId } : {}),
+        explicit_only: !ms.showAll
+      }),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error('Loading models took too long. Try again.')), MODEL_LOAD_TIMEOUT_MS)
+      })
+    ])
+    // A profile-filter or session change may have started a newer request.
+    if (modelLoads.get(botId) !== load) return
     const providers: ProviderModels[] = (r.providers ?? [])
       .filter((p: any) => p.authenticated && p.models?.length)
       .map((p: any) => ({ slug: p.slug, name: p.name, current: !!p.is_current, models: p.models, caps: p.capabilities ?? {} }))
     setMs({ options: { ...ms.options, [botId]: { providers, model: r.model, provider: r.provider } } })
+    modelFetched.set(botId, { key, at: Date.now() })
   } catch (err) {
     console.warn('model.options failed', err)
+    if (modelLoads.get(botId) === load) {
+      setMs({ errors: { ...ms.errors, [botId]: (err as Error).message || "Couldn't load models." } })
+    }
   } finally {
-    setMs({ loading: { ...ms.loading, [botId]: false } })
+    clearTimeout(timer)
+    if (modelLoads.get(botId) === load) {
+      modelLoads.delete(botId)
+      setMs({ loading: { ...ms.loading, [botId]: false } })
+    }
   }
 }
 
@@ -103,7 +130,7 @@ export function setShowAll(botId: string, showAll: boolean, sessionId?: string) 
     /* per-viewer convenience only */
   }
   setMs({ showAll, options: {} })
-  void loadModelOptions(botId, sessionId)
+  void loadModelOptions(botId, sessionId, true)
 }
 
 export function capsFor(botId: string, provider: string, model: string) {
