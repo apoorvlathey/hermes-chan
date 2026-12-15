@@ -33,6 +33,7 @@ export class BotConnection {
   private pending = new Map<string, ServerRequest>()
   private lastError: string | undefined
   private reconnecting: Promise<void> | null = null
+  private modelGateway: GatewayClient | null = null
 
   constructor(readonly bot: BotConfig, private sinks: Sinks) {
     this.status = { botId: bot.id, state: 'connecting' }
@@ -102,6 +103,7 @@ export class BotConnection {
     if (this.reconnecting) return this.reconnecting
     this.reconnecting = (async () => {
       this.setStatus('connecting', 'Reconnecting…')
+      this.stopModelGateway()
       const old = this.gw
       this.pending.clear()
       try {
@@ -120,6 +122,9 @@ export class BotConnection {
 
   async request(method: string, params: Record<string, unknown> = {}) {
     try {
+      // The gateway serializes controls on each WebSocket. A slow catalogue lookup must never
+      // sit ahead of prompt.submit / session.create / interrupts on the chat connection.
+      if (method === 'model.options') return await this.requestModelOptions(params)
       const res = await this.gw.request(method, params)
       if (this.status.state !== 'ready') this.setStatus('ready')
       return res
@@ -128,6 +133,39 @@ export class BotConnection {
       // Errors cross IPC as plain objects; keep the bits the UI reads.
       throw new Error(JSON.stringify({ message: e.message, code: e.code, data: e.data }))
     }
+  }
+
+  private async requestModelOptions(params: Record<string, unknown>) {
+    if (!this.modelGateway) {
+      this.modelGateway = new GatewayClient({
+        connect: (start, recover) => connectGateway(this.bot.transport, start, recover),
+        source: 'tui',
+        client: { name: 'hermes-chan-models', version: app.getVersion() }
+      })
+      this.modelGateway.start()
+      this.modelGateway.drain()
+    }
+    const gw = this.modelGateway
+    let timer: ReturnType<typeof setTimeout> | undefined
+    try {
+      return await Promise.race([
+        gw.request('model.options', params, 20_000),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error('Loading models took too long. Try again.')), 20_000)
+        })
+      ])
+    } catch (err) {
+      // Dispose only the catalogue socket, including a bootstrap that never completed.
+      if (this.modelGateway === gw) this.stopModelGateway()
+      throw err
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+
+  private stopModelGateway() {
+    this.modelGateway?.kill('model catalogue closed')
+    this.modelGateway = null
   }
 
   /** Store an image on the gateway host (`/api/chat/image-upload`); returns its gateway-visible path. */
@@ -197,6 +235,7 @@ export class BotConnection {
   }
 
   stop() {
+    this.stopModelGateway()
     this.gw.kill('app quit')
   }
 

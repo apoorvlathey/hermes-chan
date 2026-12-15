@@ -4,7 +4,7 @@ import { useRef, useSyncExternalStore } from 'react'
 
 import type { AppConfig, BotStatus, GatewayEventEnvelope, KanbanBoardInfo, ServerRequestEnvelope, Workstream } from '../../shared/types'
 import { hermes } from './bridge'
-import { applyFastAfterCreate, applyInfo, createParamsFor, fencedMutate, knownGeneration, loadSessionModel, type ModelPick, noteFence } from './models'
+import { applyFastAfterCreate, applyInfo, createParamsFor, fencedMutate, knownGeneration, loadModelOptions, loadSessionModel, type ModelPick, noteFence } from './models'
 import { CLIENT_COMMANDS, forgetCatalog, loadCatalog, parseSlash } from './slash'
 import { backgroundDone, type BackgroundDone, isSilentReply, kanbanUpdates, type KanbanUpdate, cronOutput, cronReport, handoff, splitReply, withReply, type ReplyQuote, humanJobName, typedAsk, unwrapSteer, userDisplay } from './transcript'
 
@@ -1294,6 +1294,7 @@ export async function boot() {
     set(s => ({ statuses: { ...s.statuses, [st.botId]: st } }))
     if (st.state === 'ready') {
       scheduleRefresh(st.botId, 50)
+      if (was !== 'ready') void loadModelOptions(st.botId)
       // Back after a drop: a new socket has no session subscriptions, so re-open this bot's loaded
       // chats to get live replies (and anything that arrived while offline).
       if (was && was !== 'ready') {
@@ -1308,7 +1309,12 @@ export async function boot() {
   // The network came back: retry anything offline right away instead of waiting on backoff.
   window.addEventListener('online', () => void hermes.reconnect().catch(() => undefined))
 
-  for (const b of config.bots) if (statuses[b.id]?.state === 'ready') scheduleRefresh(b.id, 50)
+  for (const b of config.bots) {
+    if (statuses[b.id]?.state === 'ready') {
+      scheduleRefresh(b.id, 50)
+      void loadModelOptions(b.id)
+    }
+  }
   setInterval(() => config.bots.forEach(b => scheduleRefresh(b.id, 0)), 45_000)
 
   window.addEventListener('focus', () => {

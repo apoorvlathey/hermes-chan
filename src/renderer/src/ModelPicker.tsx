@@ -25,7 +25,7 @@ export function ModelPicker({ threadKey, bot }: { threadKey: string | null; bot:
   const pick = useStore(s => (threadKey ? s.threads[threadKey]?.model : undefined))
   const liveId = useStore(s => (threadKey ? s.threads[threadKey]?.liveId : undefined))
   const running = useStore(s => (threadKey ? !!s.threads[threadKey]?.running : false))
-  const { options, loading, favorites, showAll } = useModels()
+  const { options, loading, errors, favorites, showAll } = useModels()
   const [open, setOpen] = useState(false)
   const [q, setQ] = useState('')
   const [error, setError] = useState<string | null>(null)
@@ -117,7 +117,15 @@ export function ModelPicker({ threadKey, bot }: { threadKey: string | null; bot:
 
           <div className="model-list">
             {!inv && loading[bot.id] && <div className="model-empty shimmer">Loading models…</div>}
-            {inv && !sections.groups.length && <div className="model-empty">No models match.</div>}
+            {errors[bot.id] && (
+              <div className="model-empty" role="alert">
+                {errors[bot.id]}
+                <button className="model-showall" onClick={() => void loadModelOptions(bot.id, liveId, true)} disabled={loading[bot.id]}>
+                  Retry loading models
+                </button>
+              </div>
+            )}
+            {inv && !sections.groups.length && <div className="model-empty">{q.trim() ? 'No models match.' : 'No configured models available.'}</div>}
 
             {sections.favRows.length > 0 && (
               <section>
