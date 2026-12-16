@@ -1,3 +1,4 @@
+import { ConnectionSettings } from './ConnectionSettings'
 /** A bot's settings, opened from its tile's right-click menu: its name, description and colour, its
  *  soul (SOUL.md), and which skills, toolsets and MCP servers it can use. Reads and saves go through
  *  the gateway's profile editor (`profiles.describe` / `profiles.configure`), the same calls the
@@ -6,7 +7,8 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 
 import { Avatar } from './Avatar'
 import { hermes } from './bridge'
-import { closeBotSettings, openBotSettings, scheduleRefresh, useStore, type BotSettingsTab } from './store'
+import { refreshSettingsBot, useStore } from './store'
+import type { BotSettingsTab, SettingsTarget } from '../../shared/types'
 
 interface Toolset {
   name: string
@@ -37,7 +39,8 @@ const TABS: { id: BotSettingsTab; label: string }[] = [
   { id: 'profile', label: 'Profile' },
   { id: 'soul', label: 'Soul' },
   { id: 'skills', label: 'Skills' },
-  { id: 'tools', label: 'Tools' }
+  { id: 'tools', label: 'Tools' },
+  { id: 'connections', label: 'Connections' }
 ]
 
 const COLORS = [
@@ -94,18 +97,25 @@ function changes(base: Loaded, d: Draft) {
   }
 }
 
-export function BotSettings() {
-  const open = useStore(s => s.botSettings)
-  const bot = useStore(s => (open ? s.bots[open.botId] : undefined))
-  const cfg = useStore(s => (open ? s.config?.bots.find(b => b.id === open.botId) : undefined))
-  const online = useStore(s => !!open && s.statuses[open.botId]?.state === 'ready')
+export function BotSettings({
+  target,
+  onTab,
+  guard
+}: {
+  target: SettingsTarget
+  onTab: (tab: BotSettingsTab) => void
+  guard: React.RefObject<(() => boolean) | null>
+}) {
+  const { botId, tab } = target
+  const bot = useStore(s => s.bots[botId])
+  const cfg = useStore(s => s.config?.bots.find(b => b.id === botId))
+  const online = useStore(s => s.statuses[botId]?.state === 'ready')
   const [base, setBase] = useState<Loaded | null>(null)
   const [draft, setDraft] = useState<Draft | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [saving, setSaving] = useState(false)
   const [saved, setSaved] = useState(false)
 
-  const botId = open?.botId ?? ''
   const profile = cfg?.transport.profile ?? 'default'
 
   const reload = async () => {
@@ -120,28 +130,38 @@ export function BotSettings() {
   }
 
   useEffect(() => {
-    setBase(null)
-    setDraft(null)
-    setSaved(false)
-    if (botId && online) void reload()
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [botId, online])
+    if (online && !base) void reload()
+  }, [online])
 
   const dirty = base && draft ? changes(base, draft) : null
   const anyDirty = !!dirty && Object.values(dirty).some(Boolean)
 
-  const close = () => {
-    if (anyDirty && !window.confirm('Discard your unsaved changes?')) return
-    closeBotSettings()
-  }
+  useEffect(() => {
+    guard.current = () => !saving && (!anyDirty || window.confirm('Discard your unsaved changes?'))
+    const preventLoss = (e: BeforeUnloadEvent) => {
+      if (anyDirty || saving) e.preventDefault()
+    }
+    window.addEventListener('beforeunload', preventLoss)
+    return () => {
+      guard.current = null
+      window.removeEventListener('beforeunload', preventLoss)
+    }
+  }, [anyDirty, saving, guard])
 
   const save = async () => {
-    if (!base || !draft || !dirty || !anyDirty || saving) return
+    if (!online || !base || !draft || !dirty || !anyDirty || saving) return
     setSaving(true)
     setError(null)
     const params: Record<string, unknown> = { name: base.profile }
     if (dirty.profile) {
-      params.ui_meta = { 'hermes-bots': { ...base.meta, title: draft.title.trim() || base.profile, description: draft.description.trim(), color: draft.color || undefined } }
+      params.ui_meta = {
+        'hermes-bots': {
+          ...base.meta,
+          title: draft.title.trim() || base.profile,
+          description: draft.description.trim(),
+          color: draft.color || undefined
+        }
+      }
       params.ui_meta_expected_revisions = { 'hermes-bots': base.metaRevision }
       params.description = draft.description.trim()
     }
@@ -152,11 +172,14 @@ export function BotSettings() {
     try {
       const r = await hermes.request<any>(botId, 'profiles.configure', params)
       const applied = (r?.applied ?? {}) as Record<string, unknown>
-      if (applied.ui_meta_conflicts) throw new Error('This bot’s profile was changed somewhere else. Reload to see the latest, then make your change again.')
+      if (applied.ui_meta_conflicts)
+        throw new Error(
+          'This bot’s profile was changed somewhere else. Reload to see the latest, then make your change again.'
+        )
       const failed = Object.entries(applied).filter(([k, v]) => v === false && !k.startsWith('ui_meta_'))
       if (failed.length) throw new Error(`Couldn’t save ${failed.map(([k]) => SECTION[k] ?? k).join(', ')}.`)
       await reload()
-      scheduleRefresh(botId, 0)
+      void refreshSettingsBot(botId)
       setSaved(true)
     } catch (err) {
       setError(friendly(err))
@@ -165,103 +188,107 @@ export function BotSettings() {
     }
   }
 
-  // ⌘S saves, Esc closes (asking first when there are unsaved changes).
   const saveRef = useRef(save)
   saveRef.current = save
-  const closeRef = useRef(close)
-  closeRef.current = close
   useEffect(() => {
-    if (!open) return
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 's' && e.metaKey) {
         e.preventDefault()
         void saveRef.current()
-      } else if (e.key === 'Escape') {
-        e.preventDefault()
-        e.stopPropagation()
-        closeRef.current()
       }
     }
-    window.addEventListener('keydown', onKey, true)
-    return () => window.removeEventListener('keydown', onKey, true)
-  }, [open])
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [])
 
-  if (!open || !bot) return null
-  const tab = open.tab
+  if (!bot || !cfg) return null
   const set = (patch: Partial<Draft>) => {
     setSaved(false)
     setDraft(d => (d ? { ...d, ...patch } : d))
   }
 
   return (
-    <div className="bs-overlay" onMouseDown={e => e.target === e.currentTarget && close()}>
-      <div className="bs-sheet" role="dialog" aria-label={`${bot.name} settings`} style={{ ['--bot' as string]: draft?.color || bot.color }}>
-        <nav className="bs-nav">
-          <div className="bs-who">
-            <Avatar bot={{ ...bot, color: draft?.color || bot.color }} size={40} />
-            <div>
-              <div className="bs-name">{draft?.title || bot.name}</div>
-              <div className="bs-profile">{cfg?.transport.kind === 'ssh' ? `${profile} on ${cfg.transport.host}` : `${profile} on this Mac`}</div>
-            </div>
+    <section
+      className="bs-main"
+      aria-label={`${bot.name} settings`}
+      style={{ ['--bot' as string]: draft?.color || bot.color }}
+    >
+      <div className="bs-who">
+        <Avatar bot={{ ...bot, color: draft?.color || bot.color }} size={40} />
+        <div>
+          <div className="bs-name">{draft?.title || bot.name}</div>
+          <div className="bs-profile">
+            {cfg?.transport.kind === 'ssh' ? `${profile} on ${cfg.transport.host}` : `${profile} on this Mac`}
           </div>
-          {TABS.map(t => (
-            <button key={t.id} className={`bs-tab ${tab === t.id ? 'on' : ''}`} onClick={() => openBotSettings(botId, t.id)}>
-              {t.label}
-              {dirty && tabDirty(t.id, dirty) && <span className="bs-dot" title="Unsaved changes" />}
-            </button>
-          ))}
-        </nav>
-
-        <section className="bs-main">
-          <header className="bs-head">
-            <h2>{TABS.find(t => t.id === tab)?.label}</h2>
-            <button className="kb-close" onClick={close} title="Close (Esc)" aria-label="Close settings">
-              <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" aria-hidden>
-                <path d="M4 4l8 8M12 4l-8 8" />
-              </svg>
-            </button>
-          </header>
-
-          <div className={`bs-body ${tab === 'soul' ? 'fill' : ''}`}>
-            {!online ? (
-              <p className="bs-state">{bot.name} is offline. Settings load once it reconnects.</p>
-            ) : !draft ? (
-              error ? (
-                <p className="bs-state bad">{error}</p>
-              ) : (
-                <p className="bs-state">Loading…</p>
-              )
-            ) : tab === 'profile' ? (
-              <ProfileTab draft={draft} set={set} />
-            ) : tab === 'soul' ? (
-              <SoulTab soul={draft.soul} onChange={soul => set({ soul })} />
-            ) : tab === 'skills' ? (
-              <SkillsTab skills={draft.skills} onChange={skills => set({ skills })} />
-            ) : (
-              <ToolsTab toolsets={draft.toolsets} mcp={draft.mcp} onChange={set} />
-            )}
-          </div>
-
-          <footer className="bs-foot">
-            <span className={`bs-status ${error && draft ? 'bad' : ''}`}>
-              {error && draft ? error : saved && !anyDirty ? 'Saved. New chats use the changes.' : anyDirty ? 'Unsaved changes' : ' '}
-            </span>
-            <button className="kb-btn" disabled={!anyDirty || saving} onClick={() => base && (setDraft(base), setError(null))}>
-              Revert
-            </button>
-            <button className="kb-btn primary" disabled={!anyDirty || saving} onClick={() => void save()}>
-              {saving ? 'Saving…' : 'Save'}
-            </button>
-          </footer>
-        </section>
+        </div>
       </div>
-    </div>
+      <nav className="bs-tabs" aria-label="Bot sections">
+        {TABS.map(t => (
+          <button
+            key={t.id}
+            className={`bs-tab ${tab === t.id ? 'on' : ''}`}
+            aria-pressed={tab === t.id}
+            onClick={() => onTab(t.id)}
+          >
+            {t.label}
+            {dirty && tabDirty(t.id, dirty) && <span className="bs-dot" title="Unsaved changes" />}
+          </button>
+        ))}
+      </nav>
+
+      <div className={`bs-body ${tab === 'soul' ? 'fill' : ''}`}>
+        {!online ? (
+          <p className="bs-state">{bot.name} is offline. Settings load once it reconnects.</p>
+        ) : tab === 'connections' ? (
+          <ConnectionSettings key={botId} botId={botId} profile={profile} />
+        ) : !draft ? (
+          error ? (
+            <p className="bs-state bad">{error}</p>
+          ) : (
+            <p className="bs-state">Loading…</p>
+          )
+        ) : tab === 'profile' ? (
+          <ProfileTab draft={draft} set={set} />
+        ) : tab === 'soul' ? (
+          <SoulTab soul={draft.soul} onChange={soul => set({ soul })} />
+        ) : tab === 'skills' ? (
+          <SkillsTab skills={draft.skills} onChange={skills => set({ skills })} />
+        ) : (
+          <ToolsTab toolsets={draft.toolsets} mcp={draft.mcp} onChange={set} />
+        )}
+      </div>
+
+      {tab !== 'connections' && (
+        <footer className="bs-foot">
+          <span className={`bs-status ${error && draft ? 'bad' : ''}`}>
+            {error && draft
+              ? error
+              : saved && !anyDirty
+                ? 'Saved. New chats use the changes.'
+                : anyDirty
+                  ? 'Unsaved changes'
+                  : ' '}
+          </span>
+          <button
+            className="kb-btn"
+            disabled={!anyDirty || saving}
+            onClick={() => base && (setDraft(base), setError(null))}
+          >
+            Revert
+          </button>
+          <button className="kb-btn primary" disabled={!online || !anyDirty || saving} onClick={() => void save()}>
+            {saving ? 'Saving…' : 'Save'}
+          </button>
+        </footer>
+      )}
+    </section>
   )
 }
 
 const SECTION: Record<string, string> = { soul: 'the soul', description: 'the description', ui_meta: 'the name and colour', skills: 'skills', toolsets: 'toolsets', mcp_servers: 'MCP servers' }
 
 function tabDirty(tab: BotSettingsTab, d: ReturnType<typeof changes>) {
+  if (tab === 'connections') return false
   if (tab === 'profile') return d.profile
   if (tab === 'soul') return d.soul
   if (tab === 'skills') return d.skills

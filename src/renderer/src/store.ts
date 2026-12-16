@@ -2,8 +2,10 @@
  *  `useStore(selector)`. Threads are keyed `${botId}:${rootSessionId}`. */
 import { useRef, useSyncExternalStore } from 'react'
 
-import type { AppConfig, BotStatus, GatewayEventEnvelope, KanbanBoardInfo, ServerRequestEnvelope, Workstream } from '../../shared/types'
+import type { BotSettingsTab, AppConfig, BotStatus, GatewayEventEnvelope, KanbanBoardInfo, ServerRequestEnvelope, Workstream } from '../../shared/types'
 import { hermes } from './bridge'
+import { clearSettled, connection, connectionEvent, finishConnection, restoreConnection } from './connections'
+import { pruneHistory, readHistory, saveHistory } from './historyCache'
 import { applyFastAfterCreate, applyInfo, createParamsFor, fencedMutate, knownGeneration, loadModelOptions, loadSessionModel, type ModelPick, noteFence } from './models'
 import { CLIENT_COMMANDS, forgetCatalog, loadCatalog, parseSlash } from './slash'
 import { backgroundDone, type BackgroundDone, isSilentReply, kanbanUpdates, type KanbanUpdate, cronOutput, cronReport, handoff, splitReply, withReply, type ReplyQuote, humanJobName, typedAsk, unwrapSteer, userDisplay } from './transcript'
@@ -99,6 +101,7 @@ export interface Thread {
   liveId?: string
   title: string
   isBotChat: boolean
+  /** History is pending, even when a cached transcript is already visible. */
   loading: boolean
   items: Item[]
   running: boolean
@@ -115,7 +118,13 @@ export interface Prompt {
   key: string
   botId: string
   sessionId: string
-  kind: 'approval' | 'clarify'
+  kind: 'approval' | 'clarify' | 'value' | 'setup'
+  method?: string
+  risk?: string
+  fields?: Record<string, any>
+  error?: string
+  busy?: boolean
+  legacy?: boolean
   /** Canonical gateways: event-borne prompts answered over RPC. */
   promptId?: string
   generation?: number
@@ -124,7 +133,7 @@ export interface Prompt {
   command?: string
   description?: string
   question?: string
-  questions?: { qid: string; question: string; choices?: string[] | null }[]
+  questions?: { qid: string; question: string; choices?: string[] | null; multi_select?: boolean }[]
   choices?: string[]
 }
 
@@ -146,7 +155,7 @@ interface State {
   live: Record<string, string>
   prompts: Prompt[]
   view: View | null
-  seen: Record<string, number>
+  replies: Record<string, { preview?: number; unread: boolean }>
   showRoutine: boolean
   /** Local order of pinned rows (row keys); the pin itself lives on the session in Hermes. */
   pinOrder: string[]
@@ -162,17 +171,15 @@ interface State {
   kanbanBoards: Record<string, KanbanBoardInfo[]>
   /** A task to open when the board next shows (from a Kanban update in a chat). */
   kanbanFocus: { board: string; taskId: string } | null
-  /** The bot settings sheet, when open: which bot and which section. */
-  botSettings: { botId: string; tab: BotSettingsTab } | null
   /** Every Hermes profile's display name, per host: names Kanban assignees that aren't our bots. */
   profileTitles: Record<string, Record<string, string>>
 }
 
-export type BotSettingsTab = 'profile' | 'soul' | 'skills' | 'tools'
+
 
 // ─── store core ─────────────────────────────────────────────────────────────────────────────────
 
-const SEEN_KEY = 'hermes-chan.seen.v1'
+const REPLIES_KEY = 'hermes-chan.replies.v1'
 const PIN_ORDER_KEY = 'hermes-chan.pinOrder.v1'
 const PREFS_KEY = 'hermes-chan.prefs.v1'
 
@@ -182,6 +189,65 @@ const readJson = <T>(k: string, fallback: T): T => {
     return raw ? (JSON.parse(raw) as T) : fallback
   } catch {
     return fallback
+  }
+}
+
+// Scope each snapshot to the configured connection as well as the bot id.
+// Never restore transcripts, live subscriptions, activity spinners or mutation errors.
+const SIDEBAR_PREFIX = 'hermes-chan.sidebar.v1:'
+type ConfigBot = AppConfig['bots'][number]
+const sidebarKey = ({ id, transport: t }: ConfigBot) =>
+  SIDEBAR_PREFIX + JSON.stringify([id, t.kind, t.kind === 'ssh' ? t.host : '', t.profile, t.hermes])
+
+type CachedRow = Pick<SessionRow, 'id' | 'resumeId' | 'title' | 'source' | 'preview' | 'lastActive' | 'messageCount' | 'pinned'>
+interface SidebarCache {
+  canonicalId?: string
+  name: string
+  color: string
+  rows: CachedRow[]
+}
+
+function readSidebar(bot: ConfigBot) {
+  const cache = readJson<SidebarCache | null>(sidebarKey(bot), null)
+  if (!cache || typeof cache.name !== 'string' || typeof cache.color !== 'string' || !Array.isArray(cache.rows)) return
+  const rows: SessionRow[] = []
+  for (const r of cache.rows) {
+    if (!r || typeof r.id !== 'string' || typeof r.resumeId !== 'string' || typeof r.title !== 'string' ||
+        typeof r.source !== 'string' || typeof r.preview !== 'string' || typeof r.pinned !== 'boolean' ||
+        !Number.isFinite(r.lastActive) || !Number.isFinite(r.messageCount)) return
+    rows.push({
+      key: threadKey(bot.id, r.id), botId: bot.id, id: r.id, resumeId: r.resumeId, title: r.title,
+      source: r.source, preview: r.preview, lastActive: r.lastActive, messageCount: r.messageCount,
+      pinned: r.pinned, lastReply: '', running: false
+    })
+  }
+  const id = cache.canonicalId
+  const canonical = typeof id === 'string' && id ? { id, resumeId: id, lastActive: 0 } : undefined
+  return { name: cache.name, color: cache.color, canonical, rows }
+}
+
+function persistSidebar(previous: State['sessions']) {
+  for (const cfg of state.config?.bots ?? []) {
+    const rows = state.sessions[cfg.id]
+    const bot = state.bots[cfg.id]
+    if (!bot || !rows || rows === previous[cfg.id]) continue
+    const cache: SidebarCache = {
+      canonicalId: bot.canonical?.id,
+      name: bot.name,
+      color: bot.color,
+      rows: rows.filter(r => !r.draft).map(r => ({
+        id: r.id, resumeId: r.resumeId, title: r.title, source: r.source,
+        preview: r.title ? '' : (r.preview ?? '').slice(0, 160), lastActive: r.lastActive,
+        messageCount: r.messageCount, pinned: r.pinned
+      }))
+    }
+    try {
+      const key = sidebarKey(cfg)
+      const text = JSON.stringify(cache)
+      if (localStorage.getItem(key) !== text) localStorage.setItem(key, text)
+    } catch {
+      // A full or unavailable cache must never interrupt live updates.
+    }
   }
 }
 
@@ -197,7 +263,7 @@ let state: State = {
   live: {},
   prompts: [],
   view: null,
-  seen: readJson(SEEN_KEY, {}),
+  replies: readJson(REPLIES_KEY, {}),
   showRoutine: prefs.showRoutine ?? false,
   pinOrder: readJson<string[]>(PIN_ORDER_KEY, []),
   setupOpen: false,
@@ -207,7 +273,6 @@ let state: State = {
   showWorkstreams: prefs.showWorkstreams ?? true,
   kanbanBoards: {},
   kanbanFocus: null,
-  botSettings: null,
   profileTitles: {}
 }
 
@@ -215,8 +280,10 @@ const listeners = new Set<() => void>()
 
 function set(patch: Partial<State> | ((s: State) => Partial<State>)) {
   const next = typeof patch === 'function' ? patch(state) : patch
+  const previous = state.sessions
   state = { ...state, ...next }
-  if ('seen' in next) localStorage.setItem(SEEN_KEY, JSON.stringify(state.seen))
+  if (next.sessions && !next.config) persistSidebar(previous) // boot already read these snapshots
+  if ('replies' in next) localStorage.setItem(REPLIES_KEY, JSON.stringify(state.replies))
   if ('pinOrder' in next) localStorage.setItem(PIN_ORDER_KEY, JSON.stringify(state.pinOrder))
   for (const l of listeners) l()
 }
@@ -277,33 +344,42 @@ export const focusedKey = (s: State = state): string | null => {
   return v.key
 }
 
-export const isUnread = (key: string, lastActive: number, s: State = state) => {
-  if (s.windowFocused && focusedKey(s) === key) return false
-  const seen = s.seen[key]
-  return seen !== undefined && lastActive > seen + 1
-}
+const reading = (key: string, s: State) => s.windowFocused && focusedKey(s) === key
+
+export const isUnread = (key: string, s: State = state) =>
+  !!s.replies[key]?.unread && !reading(key, s)
 
 export const botUnread = (bot: Bot, s: State = state) =>
-  bot.canonical ? isUnread(threadKey(bot.id, bot.canonical.id), bot.canonical.lastActive, s) : false
+  bot.canonical ? isUnread(threadKey(bot.id, bot.canonical.id), s) : false
 
 export const botBusy = (botId: string, s: State = state) =>
   Object.values(s.threads).some(t => t.botId === botId && t.running)
 
-function markSeen(key: string, ts = Date.now() / 1000) {
-  if ((state.seen[key] ?? 0) >= ts) return
-  set(s => ({ seen: { ...s.seen, [key]: ts } }))
+function markSeen(...keys: string[]) {
+  if (!keys.some(key => state.replies[key]?.unread)) return
+  const replies = { ...state.replies }
+  for (const key of keys) replies[key] = { ...replies[key], unread: false }
+  set({ replies })
+}
+
+// Persist a fingerprint, not the assistant's text. Activity timestamps also advance
+// on tools, user messages and compaction, so they only belong in sidebar ordering.
+function replyFingerprint(text: string) {
+  let hash = 2166136261
+  for (let i = 0; i < text.length; i++) hash = Math.imul(hash ^ text.charCodeAt(i), 16777619)
+  return hash
 }
 
 /** Unread chats in the sidebar (pinned and listed). */
 export function unreadSessions(s: State = state): SessionRow[] {
-  return [...pinnedSessions(s), ...visibleSessions(s)].filter(r => isUnread(r.key, r.lastActive, s))
+  return [...pinnedSessions(s), ...visibleSessions(s)].filter(r => isUnread(r.key, s))
 }
 
 /** Mark every unread chat in the sidebar as read. */
 export function markAllRead() {
   const rows = unreadSessions()
   if (!rows.length) return
-  set(s => ({ seen: { ...s.seen, ...Object.fromEntries(rows.map(r => [r.key, Math.max(r.lastActive, Date.now() / 1000)])) } }))
+  markSeen(...rows.map(r => r.key))
 }
 
 const isRoutine = (r: { source: string; title: string }, hidden: string[]) =>
@@ -358,13 +434,14 @@ const pendingPins = new Set<string>()
 const pinVersions = new Map<string, number>()
 const avatarRequested = new Set<string>()
 
-async function refreshBot(botId: string) {
+async function refreshBot(botId: string, profileOnly = false) {
   const cfg = state.config?.bots.find(b => b.id === botId)
   if (!cfg) return
   const profile = cfg.transport.profile
   try {
     const pinSnapshot = new Map(pinVersions)
     const profiles = await hermes.request<{ profiles: any[] }>(botId, 'profiles.list', {})
+    if (profileOnly && !state.config?.bots.some(b=>sidebarKey(b)===sidebarKey(cfg))) return
     const p = profiles.profiles.find(x => x.name === profile) ?? profiles.profiles.find(x => x.is_default)
     const meta = p?.ui_meta?.['hermes-bots'] ?? {}
     const canon = p?.canonical_session
@@ -383,10 +460,17 @@ async function refreshBot(botId: string) {
     const titles = Object.fromEntries(
       profiles.profiles.map(x => [String(x.name), String(x.ui_meta?.['hermes-bots']?.title || x.display_name || x.name)])
     )
+    const firstProfile = !profilesLoaded.has(botId)
+    const canonicalChanged = state.bots[botId]?.canonical?.id !== bot.canonical?.id
+    profilesLoaded.add(botId)
     set(s => ({
       bots: { ...s.bots, [botId]: bot },
       profileTitles: { ...s.profileTitles, [hostKey(botId, s)]: titles }
     }))
+
+    if ((firstProfile || canonicalChanged) && state.view?.kind === 'bot' && state.view.botId === botId) {
+      openBot(botId)
+    }
 
     if (p?.has_avatar && !avatarRequested.has(botId)) {
       avatarRequested.add(botId)
@@ -396,8 +480,10 @@ async function refreshBot(botId: string) {
         .catch(() => avatarRequested.delete(botId))
     }
 
+    if (profileOnly) return
     // Dashboard history filters cron before LIMIT. The live feed adds running state,
     // recent routines and sessions that have not reached storage yet.
+    const before = state.replies
     const [history, live] = await Promise.all([
       hermes.recentSessions(botId).catch(err => {
         console.warn('History unavailable', botId, err)
@@ -434,21 +520,28 @@ async function refreshBot(botId: string) {
       else if (row && pendingRows.has(old.key)) Object.assign(row, old)
     }
 
-    // First sight of a row: treat as already read so a fresh install isn't a wall of dots.
-    const seen = { ...state.seen }
-    let seenChanged = false
-    const prime = (key: string, ts: number) => {
-      if (seen[key] === undefined) {
-        seen[key] = ts
-        seenChanged = true
-      }
+    // The picker provides the last assistant preview even for chats we haven't
+    // opened. First sight establishes a baseline. Never infer a reply from a
+    // missing feed, a running turn or a preview disappearing during compaction.
+    const replies = { ...state.replies }
+    let changed = false
+    for (const r of live?.sessions ?? []) {
+      const canonical = canon && (r.id === canon.id || r.id === canon.resolved_id)
+      const key = threadKey(botId, canonical ? canon.id : r.id)
+      const prev = replies[key]
+      if (prev !== before[key] || (r.running && prev) || r.last_reply === undefined) continue
+      const text = r.last_reply?.trim() || ''
+      if (prev?.preview !== undefined && (!text || isSilentReply(text))) continue
+      const preview = replyFingerprint(text)
+      if (prev?.preview === preview) continue
+      const unread = prev?.preview === undefined ? !!prev?.unread : !reading(key, state)
+      replies[key] = { preview, unread }
+      changed = true
     }
-    rows.forEach(r => prime(r.key, r.lastActive))
-    if (bot.canonical) prime(threadKey(botId, bot.canonical.id), bot.canonical.lastActive)
 
     set(s => ({
       sessions: { ...s.sessions, [botId]: rows },
-      ...(seenChanged ? { seen } : {})
+      ...(changed ? { replies } : {})
     }))
   } catch (err) {
     console.warn('refresh failed', botId, err)
@@ -573,10 +666,77 @@ function mapMessages(messages: any[]): Item[] {
 
 // ─── opening threads ────────────────────────────────────────────────────────────────────────────
 
+const profilesLoaded = new Set<string>()
+const attaching = new Map<string, symbol>()
+const refreshingHistory = new Set<string>()
+
+function historyScope(botId: string) {
+  const bot = state.config?.bots.find(b => b.id === botId)
+  return bot && sidebarKey(bot)
+}
+
+function cacheThread(t: Thread, items = t.items) {
+  const scope = historyScope(t.botId)
+  if (scope && t.rootId) void saveHistory(scope, t.rootId, items)
+}
+
+async function restoreThread(t: Thread) {
+  const scope = historyScope(t.botId)
+  if (!scope || !t.rootId) return
+  const items = await readHistory(scope, t.rootId)
+  const current = state.threads[t.key]
+  // The gateway may have won the race. Cached ids also belong to a previous
+  // renderer process and must not collide with ids allocated in this one.
+  if (!items.length || !current || current.liveId || current.items.length || current.running) return
+  patchThread(t.key, () => ({ items: items.map(item => ({ ...item, id: nid() })) }))
+}
+
+// Retain mounted message nodes (including expanded tools and inner scroll
+// positions) when a refresh only adds messages at the end.
+function reconcile(previous: Item[], fresh: Item[]) {
+  return fresh.map((item, i) => {
+    const old = previous[i]
+    return old?.kind === item.kind && old.ts === item.ts ? { ...item, id: old.id } : item
+  })
+}
+
+/** Already subscribed chats only need a read. Never replace a turn that
+ * started while that read was in flight, or erase local command output. */
+async function refreshHistory(t: Thread) {
+  if (!t.liveId || t.running || attaching.has(t.key) || refreshingHistory.has(t.key) || t.items.some(i => i.kind === 'command')) return
+  refreshingHistory.add(t.key)
+  patchThread(t.key, () => ({ loading: true }))
+  try {
+    const res = await hermes.request<{ messages: any[] }>(t.botId, 'session.history', { session_id: t.liveId })
+    const current = state.threads[t.key]
+    if (current?.items !== t.items || current.running || attaching.has(t.key) || !Array.isArray(res.messages)) return
+    const items = reconcile(t.items, mapMessages(res.messages))
+    patchThread(t.key, () => ({ items }))
+    cacheThread(t, items)
+  } catch {
+    // Keep the subscribed transcript when offline.
+  } finally {
+    refreshingHistory.delete(t.key)
+    patchThread(t.key, () => ({ loading: false }))
+  }
+}
+
 async function attach(key: string, botId: string, resumeId: string) {
+  const ticket = Symbol()
+  attaching.set(key, ticket)
+  const before = state.threads[key]
+  const pending = connection(botId, before.liveId ?? resumeId)
+  const prompts = state.prompts.filter(p => p.botId === botId && p.sessionId === (before.liveId ?? resumeId))
+  if (!before.liveId && !before.loading) patchThread(key, () => ({ loading: true, error: undefined }))
   try {
     const res = await hermes.request<any>(botId, 'session.resume', { session_id: resumeId })
-    const items = mapMessages(res.messages ?? [])
+    const current = state.threads[key]
+    if (attaching.get(key) !== ticket || !current) return
+    restoreConnection(botId, res.session_id, res.pending_connection, pending)
+    restorePrompts(botId, res, prompts)
+    if (before.liveId && (before.items !== current.items || before.running !== current.running)) return
+    const items = reconcile(current.items, mapMessages(res.messages ?? []))
+    if (Array.isArray(res.messages)) cacheThread(current, items.slice())
     const inflight = res.inflight
     if (inflight?.assistant) items.push({ kind: 'assistant', id: nid(), text: inflight.assistant, streaming: !!inflight.streaming })
     const running = !!(res.running ?? res.info?.running)
@@ -587,6 +747,7 @@ async function attach(key: string, botId: string, resumeId: string) {
         [key]: {
           ...s.threads[key],
           liveId: res.session_id,
+          error: undefined,
           title: res.info?.title || s.threads[key]?.title || '',
           loading: false,
           items,
@@ -597,12 +758,10 @@ async function attach(key: string, botId: string, resumeId: string) {
     }))
     noteFence(botId, res.session_id, res.revision, res.execution_generation ?? res.info?.execution_generation)
     void loadSessionModel(key, botId, res.session_id)
-    const pa = res.pending_approval
-    if (pa?.request_id) {
-      addPrompt({ key: `${botId}:${pa.request_id}`, botId, sessionId: res.session_id, kind: 'approval', requestId: pa.request_id, command: pa.command, description: pa.description, choices: pa.choices })
-    }
   } catch (err) {
-    patchThread(key, () => ({ loading: false, error: (err as Error).message }))
+    if (attaching.get(key) === ticket) patchThread(key, () => ({ loading: false, error: (err as Error).message }))
+  } finally {
+    if (attaching.get(key) === ticket) attaching.delete(key)
   }
 }
 
@@ -614,35 +773,58 @@ function ensureThread(key: string, init: Partial<Thread> & { botId: string }) {
       [key]: { key, title: '', isBotChat: false, loading: true, items: [], running: false, thinking: false, ...init }
     }
   }))
+  if (init.rootId) void restoreThread(state.threads[key])
   return true
 }
 
 export function openBot(botId: string) {
+  const previous = focusedKey()
   savePrefs({ lastBot: botId })
   set({ view: { kind: 'bot', botId } })
   const bot = state.bots[botId]
   if (!bot?.canonical) {
+    if (!profilesLoaded.has(botId)) return
     const key = `${botId}:botchat`
     ensureThread(key, { botId, isBotChat: true, loading: false, title: 'Bot Chat' })
     return
   }
   const key = threadKey(botId, bot.canonical.id)
   markSeen(key)
-  if (ensureThread(key, { botId, rootId: bot.canonical.id, isBotChat: true, title: 'Bot Chat' })) {
-    void attach(key, botId, bot.canonical.resumeId)
-  }
+  ensureThread(key, { botId, rootId: bot.canonical.id, isBotChat: true, title: 'Bot Chat' })
+  // A cached canonical id is only for display. Confirm the current bot chat
+  // and its compaction tip before subscribing or allowing a send.
+  if (!profilesLoaded.has(botId) || attaching.has(key)) return
+  const thread = state.threads[key]
+  if (!thread.liveId) void attach(key, botId, bot.canonical.resumeId)
+  else if (previous !== key) void refreshHistory(thread)
 }
+
+const waitingForBot = new Map<string, SessionRow>()
 
 export function openSession(row: SessionRow) {
   if (row.draft) {
     set({ view: { kind: 'new', botId: row.botId, key: row.key } })
     return
   }
+  const previous = focusedKey()
   set({ view: { kind: 'session', key: row.key } })
-  markSeen(row.key, Math.max(row.lastActive, Date.now() / 1000))
-  if (ensureThread(row.key, { botId: row.botId, rootId: row.id, title: row.title })) {
-    void attach(row.key, row.botId, row.resumeId)
+  markSeen(row.key)
+  // A cached row can be selected before its bot connects. Wait for ready
+  // rather than leaving a failed, unsubscribed thread in the store.
+  const created = ensureThread(row.key, { botId: row.botId, rootId: row.id, title: row.title })
+  const thread = state.threads[row.key]
+  if (thread.liveId) {
+    if (previous !== row.key) void refreshHistory(thread)
+    return
   }
+  if (attaching.has(row.key) || waitingForBot.has(row.key)) return
+  if (!created) patchThread(row.key, () => ({ loading: true, error: undefined }))
+  const status = state.statuses[row.botId]?.state
+  if (status && status !== 'ready') {
+    waitingForBot.set(row.key, row)
+    return
+  }
+  void attach(row.key, row.botId, row.resumeId)
 }
 
 /** Find the bot that owns `profile` (preferring the one the link was clicked in). */
@@ -712,7 +894,7 @@ export async function send(text: string, drafts: Draft[] = []) {
   if (!v || !key || (!text.trim() && !drafts.length)) return
   const botId = v.kind === 'session' ? state.threads[key]?.botId : v.botId
   if (!botId) return
-  if (!state.threads[key]) return
+  if (!state.threads[key] || (state.threads[key].rootId && !state.threads[key].liveId)) return
 
   // `/status`, `/skill-name …`: run it rather than sending it to the model as text.
   const slash = !drafts.length && !state.replyDraft ? parseSlash(text) : null
@@ -758,6 +940,11 @@ export async function send(text: string, drafts: Draft[] = []) {
         })
       )
     ])
+    if (uploaded.length) {
+      patchThread(sendKey, th => ({
+        items: th.items.map(i => i.id === sent.id && i.kind === 'user' ? { ...i, imagePaths: uploaded.map(u => u.path) } : i)
+      }))
+    }
     const typed = [refs.join('\n'), text].filter(s => s.trim()).join('\n\n')
     const body = reply ? withReply(reply, typed) : typed
     await submitText(botId, liveId, body, uploaded)
@@ -809,7 +996,7 @@ async function createOrReuse(key: string, botId: string) {
       live: { ...s.live, [`${botId}:${liveId}`]: finalKey },
       view: t.isBotChat || focusedKey(s) !== key ? s.view : { kind: 'session', key: finalKey },
       ...(!t.isBotChat ? { sessions: { ...s.sessions, [botId]: [row, ...(s.sessions[botId] ?? []).filter(r => r.key !== finalKey)] } } : {}),
-      seen: { ...s.seen, [finalKey]: Date.now() / 1000 },
+      replies: { ...s.replies, [finalKey]: { preview: replyFingerprint(''), unread: false } },
       ...(s.replyDraft?.key === key ? { replyDraft: { ...s.replyDraft, key: finalKey } } : {})
     }
   })
@@ -838,6 +1025,8 @@ async function submitText(botId: string, liveId: string, body: string, uploaded:
       if (key && state.threads[key]?.running) await attach(key, botId, liveId)
     }
   }
+  const thread = state.threads[state.live[`${botId}:${liveId}`]]
+  if (thread?.running) cacheThread(thread)
   scheduleRefresh(botId, 1500)
 }
 
@@ -997,30 +1186,184 @@ function dropPrompt(match: (p: Prompt) => boolean) {
   set(s => ({ prompts: s.prompts.filter(p => !match(p)) }))
 }
 
-export async function answerPrompt(p: Prompt, answer: string | Record<string, string>) {
-  dropPrompt(x => x.key === p.key)
-  if (p.requestId && !p.promptId) {
-    const result = p.kind === 'approval' ? { choice: answer } : { answers: answer }
-    await hermes.respond(p.botId, p.requestId, result)
-    return
+function approvalFields(params: Record<string, any>) {
+  const { kind, path, access, host, label, risk, allow_session, allow_permanent } = params
+  const command =
+    kind === 'access'
+      ? `${access === 'read' ? 'Read' : 'Read and write'} · ${path}`
+      : kind === 'network'
+        ? `Network · ${host || label}`
+        : params.command
+  if ((kind === 'access' && !path) || (kind === 'network' && !host))
+    return { choices: ['deny'], description: 'Missing permission target' }
+  const choices = (params.choices?.length ? params.choices : ['once', 'deny']) as string[]
+  return {
+    command,
+    description: params.description,
+    risk,
+    choices: [...new Set([...choices, 'deny'])].filter(
+      c =>
+        ['once', 'deny', 'session', 'always'].includes(c) &&
+        !(c === 'session' && allow_session === false) &&
+        !(c === 'always' && allow_permanent === false)
+    )
   }
-  const method = p.kind === 'approval' ? 'approval.respond' : 'clarify.respond'
-  const field = p.kind === 'approval' ? 'choice' : 'answer'
-  const value = typeof answer === 'string' ? answer : Object.values(answer)[0] ?? ''
-  await hermes
-    .request(p.botId, method, { session_id: p.sessionId, execution_generation: p.generation, prompt_id: p.promptId, [field]: value })
-    .catch(err => console.warn('prompt answer failed', err))
+}
+
+function canonicalPrompt(botId: string, sessionId: string, kind: 'approval' | 'clarify', p: Record<string, any>) {
+  if (!sessionId || !p.prompt_id) return
+  addPrompt({
+    botId,
+    sessionId,
+    kind,
+    key: JSON.stringify([botId, sessionId, kind, p.prompt_id]),
+    fields: p,
+    promptId: p.prompt_id,
+    generation: p.execution_generation,
+    ...(kind === 'approval'
+      ? approvalFields(p)
+      : {
+          questions: [{ qid: 'q', question: p.question, choices: p.choices, multi_select: p.multi_select }]
+        })
+  })
+}
+
+function restorePrompts(botId: string, res: any, previous: Prompt[]) {
+  const sessionId = res.session_id
+  // The wire channel re-delivers open_requests before session.resume resolves.
+  // Only canonical event prompts and the legacy approval need projection here.
+  const pending = Array.isArray(res.prompts) ? res.prompts : []
+  dropPrompt(
+    p =>
+      previous.includes(p) &&
+      !pending.some((v: any) => v.prompt_id === p.promptId) &&
+      !(p.requestId && res.open_requests?.some((r: any) => r.id === p.requestId))
+  )
+  for (const p of pending) {
+    if (p.kind === 'approval' || p.kind === 'clarify') canonicalPrompt(botId, sessionId, p.kind, p)
+  }
+  if (res.pending_approval) restoreApproval(botId, sessionId, res.pending_approval)
+  if (!res.prompts || res.pending_approval) void reconcileApprovals(botId, sessionId)
+}
+
+function restoreApproval(botId: string, sessionId: string, pa: Record<string, any>) {
+  if (
+    !pa.request_id ||
+    state.prompts.some(
+      p =>
+        p.botId === botId &&
+        p.sessionId === sessionId &&
+        (p.promptId === pa.request_id || p.fields?.request_id === pa.request_id)
+    )
+  )
+    return
+  addPrompt({
+    key: JSON.stringify([botId, sessionId, 'legacy', pa.request_id]),
+    botId,
+    sessionId,
+    kind: 'approval',
+    fields: pa,
+    legacy: true,
+    requestId: pa.request_id,
+    ...approvalFields(pa)
+  })
+}
+
+// A queued permission may outlive the turn. A delayed read must never remove
+// the live server request or bring a just-answered approval back.
+async function reconcileApprovals(botId: string, sessionId: string) {
+  const relevant = () =>
+    state.prompts.filter(p => p.botId === botId && p.sessionId === sessionId && p.kind === 'approval')
+  const before = relevant()
+  try {
+    const { approvals } = await hermes.request<{ approvals: Record<string, any>[] }>(botId, 'approval.pending', {
+      session_id: sessionId
+    })
+    const after = relevant()
+    if (!Array.isArray(approvals) || before.length !== after.length || before.some(p => !after.includes(p))) return
+    dropPrompt(
+      p =>
+        before.includes(p) && p.fields?.request_id && !approvals.some(a => a.request_id === p.fields?.request_id)
+    )
+    for (const row of approvals) restoreApproval(botId, sessionId, row)
+  } catch {
+    /* canonical-only gateway */
+  }
+}
+
+export async function answerPrompt(p: Prompt, answer: string | Record<string, unknown>) {
+  if (p.busy || !state.prompts.includes(p)) return
+  const sending = { ...p, busy: true, error: undefined }
+  addPrompt(sending)
+  try {
+    if (p.legacy) {
+      await hermes.request(p.botId, 'approval.respond', {
+        session_id: p.sessionId,
+        request_id: p.requestId,
+        choice: answer
+      })
+    } else if (p.requestId) {
+      const result =
+        typeof answer === 'object' ? answer : p.kind === 'approval' ? { choice: answer } : { value: answer }
+      await hermes.respond(p.botId, p.requestId, result)
+    } else {
+      const field = p.kind === 'approval' ? 'choice' : 'answer'
+      await hermes.request(p.botId, p.kind + '.respond', {
+        session_id: p.sessionId,
+        execution_generation: p.generation,
+        prompt_id: p.promptId,
+        [field]: answer
+      })
+    }
+    dropPrompt(x => x === sending)
+  } catch {
+    if (state.prompts.includes(sending))
+      addPrompt({ ...p, busy: false, error: 'Couldn’t send your answer. Try again after reconnecting.' })
+  }
 }
 
 function onServerRequest(r: ServerRequestEnvelope) {
-  const sid = String(r.params.session_id ?? '')
-  if (r.method === 'approval') {
-    addPrompt({ key: `${r.botId}:${r.id}`, botId: r.botId, sessionId: sid, kind: 'approval', requestId: r.id, command: r.params.command, description: r.params.description, choices: r.params.choices })
-  } else if (r.method === 'clarify') {
-    addPrompt({ key: `${r.botId}:${r.id}`, botId: r.botId, sessionId: sid, kind: 'clarify', requestId: r.id, questions: r.params.questions })
+  const { botId, id, method, params } = r
+  const sessionId = String(params.session_id ?? '')
+  const base = {
+    key: JSON.stringify([botId, sessionId, method, id]),
+    botId,
+    sessionId,
+    requestId: id,
+    method,
+    fields: params
+  }
+  if (method === 'approval') {
+    if ((params.kind === 'network' && !params.host) || (params.kind === 'access' && !params.path)) {
+      void hermes.respond(botId, id, { choice: 'deny' }).catch(() => {})
+      return
+    }
+    if (params.request_id && sessionId) {
+      dropPrompt(
+        p => !!p.legacy && p.botId === botId && p.sessionId === sessionId && p.requestId === params.request_id
+      )
+      void hermes
+        .request(botId, 'approval.received', { session_id: sessionId, request_id: params.request_id })
+        .catch(() => {})
+    }
+    addPrompt({ ...base, kind: 'approval', ...approvalFields(params) })
+  } else if (method === 'clarify') {
+    const questions = Array.isArray(params.questions)
+      ? params.questions.filter(q => typeof q?.qid === 'string' && typeof q.question === 'string')
+      : []
+    if (questions.length) addPrompt({ ...base, kind: 'clarify', questions })
+    else void hermes.respond(botId, id, {}).catch(() => {})
+  } else if (
+    ['secret', 'sudo', 'display.install.sudo', 'vault.code', 'vault.save_login', 'vault.unlock_prompt'].includes(
+      method
+    )
+  ) {
+    addPrompt({ ...base, kind: 'value' })
+  } else if (method === 'setup_beat') {
+    addPrompt({ ...base, kind: 'setup' })
   } else {
-    // Secrets, sudo, vault, previews: not supported here; decline so the agent isn't stuck.
-    void hermes.respond(r.botId, r.id, {})
+    // Never grant plugin, computer, terminal or preview access implicitly.
+    void hermes.respond(botId, id, {}).catch(() => {})
   }
 }
 
@@ -1086,33 +1429,55 @@ function onEvent({ botId, event }: GatewayEventEnvelope) {
   }
 
   const sid = event.session_id
+  if (type === 'connection.request' || type === 'connection.update') {
+    connectionEvent(botId, sid, type, payload)
+    return
+  }
   if (type === 'approval.request' || type === 'clarify.request') {
-    addPrompt({
-      key: `${botId}:${payload.prompt_id}`,
-      botId,
-      sessionId: sid ?? '',
-      kind: type === 'approval.request' ? 'approval' : 'clarify',
-      promptId: payload.prompt_id,
-      generation: payload.execution_generation,
-      command: payload.command,
-      description: payload.description,
-      question: payload.question,
-      choices: payload.choices
-    })
+    if (sid) canonicalPrompt(botId, sid, type === 'approval.request' ? 'approval' : 'clarify', payload)
     return
   }
   if (type === 'approval.settled' || type === 'clarify.settled') {
-    dropPrompt(p => p.botId === botId && p.promptId === payload.prompt_id)
+    dropPrompt(p => p.botId === botId && p.sessionId === sid && p.promptId === payload.prompt_id)
+    return
+  }
+  if (type === 'approval.cancelled') {
+    dropPrompt(p => p.botId === botId && p.sessionId === (sid || payload.session_id) && p.kind === 'approval' &&
+      (!payload.request_ids?.length || payload.request_ids.includes(p.promptId ?? p.fields?.request_id ?? p.requestId)))
     return
   }
   if (type === 'request.cancel') {
-    dropPrompt(p => p.botId === botId && p.requestId === payload.id)
+    dropPrompt(p => p.botId === botId && (!sid || p.sessionId === sid) && p.requestId === payload.id)
     return
   }
 
   if (!sid) return
   noteFence(botId, sid, payload?.revision, (event as { execution_generation?: number }).execution_generation)
   const key = state.live[`${botId}:${sid}`]
+  if (type === 'message.complete' || type === 'error') {
+    const op = connection(botId, sid)
+    if (op && !op.settled) {
+      if (['interrupted', 'cancelled'].includes(payload.status)) finishConnection(op,'interrupt')
+      else finishConnection(op,undefined,'Turn ended')
+    }
+    dropPrompt(p => p.botId === botId && p.sessionId === sid && !p.fields?.request_id)
+    if (state.prompts.some(p=>p.botId===botId && p.sessionId===sid && p.fields?.request_id))
+      void reconcileApprovals(botId,sid)
+  }
+  if (type === 'message.complete') {
+    const canonical = state.bots[botId]?.canonical
+    const root = canonical && (sid === canonical.id || sid === canonical.resumeId)
+      ? canonical.id
+      : state.sessions[botId]?.find(r => r.id === sid || r.resumeId === sid)?.id ?? sid
+    const target = key ?? threadKey(botId, root)
+    const text = typeof payload.text === 'string' ? payload.text.trim() : ''
+    const complete = !payload.error && !payload.partial && (!payload.status || payload.status === 'complete')
+    const delivered = complete && text && !isSilentReply(text)
+    // Count even identical live replies. Take the next picker snapshot as a
+    // baseline so neither this reply nor an interrupted turn can light a dot later.
+    const unread = delivered ? !reading(target, state) : !!state.replies[target]?.unread
+    set(s => ({ replies: { ...s.replies, [target]: { unread } } }))
+  }
   if (!key) {
     if (type === 'message.complete') {
       notifyReply(botId, sid, payload)
@@ -1123,6 +1488,7 @@ function onEvent({ botId, event }: GatewayEventEnvelope) {
 
   switch (type) {
     case 'message.start': {
+      clearSettled(botId,sid)
       // Turns we didn't start here (cron reports, another device or client) re-sync from the stored
       // transcript when they finish, so they get the same presentation as history.
       patchThread(key, () => ({ running: true, thinking: true }))
@@ -1207,9 +1573,9 @@ function onEvent({ botId, event }: GatewayEventEnvelope) {
       })
       notifyReply(botId, sid, payload, key)
       const done = state.threads[key]
+      if (done && !payload.error && (!payload.status || payload.status === 'complete')) cacheThread(done)
       if (done && !done.localTurn && done.liveId) void attach(key, botId, done.liveId)
       patchThread(key, () => ({ localTurn: false }))
-      if (state.windowFocused && focusedKey() === key) markSeen(key)
       scheduleRefresh(botId, 800)
       break
     }
@@ -1346,16 +1712,31 @@ export async function boot() {
   const config = await hermes.config()
   const statuses = Object.fromEntries((await hermes.statuses()).map(s => [s.botId, s]))
   const bots: Record<string, Bot> = {}
+  const sessions: State['sessions'] = {}
+  const keys = new Set(config.bots.map(sidebarKey))
+  void pruneHistory(keys)
+  try {
+    for (let i = localStorage.length - 1; i >= 0; i--) {
+      const key = localStorage.key(i)
+      if (key?.startsWith(SIDEBAR_PREFIX) && !keys.has(key)) localStorage.removeItem(key)
+    }
+  } catch { /* storage unavailable */ }
   for (const b of config.bots) {
-    bots[b.id] = { id: b.id, name: b.name ?? b.transport.profile, color: b.color ?? 'hsl(45 90% 60%)' }
+    const cached = readSidebar(b)
+    bots[b.id] = {
+      id: b.id, canonical: cached?.canonical, name: cached?.name ?? b.name ?? b.transport.profile,
+      color: cached?.color ?? b.color ?? 'hsl(45 90% 60%)'
+    }
+    if (cached) sessions[b.id] = cached.rows
   }
-  set({ config, statuses, bots })
+  set({ config, statuses, bots, sessions })
 
   hermes.onEvent(onEvent)
   hermes.onOpenChat(openFromNotice)
   hermes.onRequest(onServerRequest)
   hermes.onStatus(st => {
     const was = state.statuses[st.botId]?.state
+    if (st.state !== 'ready') dropPrompt(p => p.botId === st.botId && !!p.requestId)
     set(s => ({ statuses: { ...s.statuses, [st.botId]: st } }))
     if (st.state === 'ready') {
       scheduleRefresh(st.botId, 50)
@@ -1367,6 +1748,11 @@ export async function boot() {
         for (const t of Object.values(state.threads)) {
           if (t.botId === st.botId && t.liveId) void attach(t.key, t.botId, t.liveId)
         }
+      }
+      for (const [key, row] of waitingForBot) {
+        if (row.botId !== st.botId) continue
+        waitingForBot.delete(key)
+        void attach(key, st.botId, row.resumeId)
       }
     }
   })
@@ -1390,30 +1776,7 @@ export async function boot() {
   window.addEventListener('blur', () => set({ windowFocused: false }))
 
   const first = prefs.lastBot && config.bots.some(b => b.id === prefs.lastBot) ? prefs.lastBot : config.bots[0]?.id
-  if (first) {
-    set({ view: { kind: 'bot', botId: first } })
-    // Open once the bot's canonical chat is known.
-    const tryOpen = () => {
-      if (state.view?.kind === 'bot' && state.view.botId === first && state.bots[first]?.canonical) {
-        openBot(first)
-        return true
-      }
-      return false
-    }
-    if (!tryOpen()) {
-      const unsub = (() => {
-        const l = () => {
-          if (state.bots[first]?.canonical || state.statuses[first]?.state === 'error') {
-            listeners.delete(l)
-            if (state.view?.kind === 'bot' && state.view.botId === first) openBot(first)
-          }
-        }
-        listeners.add(l)
-        return () => listeners.delete(l)
-      })()
-      setTimeout(unsub, 60_000)
-    }
-  }
+  if (first) openBot(first)
 }
 
 // ─── workstreams ───────────────────────────────────────────────────────────────────────────────
@@ -1490,8 +1853,44 @@ export function openKanban(botId?: string, focus?: { board: string; taskId: stri
   set({ view: { kind: 'kanban', botId: host?.botId ?? id }, kanbanFocus: focus ?? null })
 }
 
-export const openBotSettings = (botId: string, tab: BotSettingsTab = 'profile') => set({ botSettings: { botId, tab } })
-export const closeBotSettings = () => set({ botSettings: null })
+export const openBotSettings = (botId: string, tab: BotSettingsTab = 'profile') =>
+  void hermes.openPreferences({ botId, tab })
+
+// The settings renderer shares the main process's gateways. Never subscribe to
+// chat transcripts, handle agent prompts, or send notifications in this window.
+export const refreshSettingsBot = (botId: string) => refreshBot(botId, true)
+function setSettingsConfig(config: AppConfig) {
+  const bots: Record<string, Bot> = {}
+  for (const b of config.bots) {
+    if (state.bots[b.id] && state.config?.bots.some(prev => sidebarKey(prev) === sidebarKey(b))) {
+      bots[b.id] = state.bots[b.id]
+      continue
+    }
+    const cached = readSidebar(b)
+    bots[b.id] = {
+      id: b.id,
+      name: cached?.name ?? b.name ?? b.transport.profile,
+      color: cached?.color ?? b.color ?? 'hsl(45 90% 60%)'
+    }
+  }
+  set({ config, bots })
+}
+
+export async function bootSettings() {
+  const config = await hermes.config()
+  setSettingsConfig(config)
+  hermes.onSettingsConfig(setSettingsConfig)
+  hermes.onEvent(({ botId, event }) => {
+    if (event.type === 'connection.update') connectionEvent(botId, event.session_id, event.type, event.payload)
+  })
+  hermes.onStatus(st => {
+    set(s => ({ statuses: { ...s.statuses, [st.botId]: st } }))
+    if (st.state === 'ready') void refreshSettingsBot(st.botId)
+  })
+  const statuses = await hermes.statuses()
+  set(s => ({ statuses: { ...Object.fromEntries(statuses.map(st => [st.botId, st])), ...s.statuses } }))
+  for (const b of config.bots) if (state.statuses[b.id]?.state === 'ready') void refreshSettingsBot(b.id)
+}
 
 export const clearKanbanFocus = () => state.kanbanFocus && set({ kanbanFocus: null })
 

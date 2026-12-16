@@ -2,12 +2,14 @@ import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 
-import { app, BrowserWindow, ipcMain, Menu, nativeTheme, Notification, powerMonitor, shell } from 'electron'
+import { app, BrowserWindow, ipcMain, Menu, Notification, powerMonitor, shell } from 'electron'
 
-import type { AppConfig, BotConfig, BotStatus, ContextMenuItem, GatewayEventEnvelope, ReplyNotice, ServerRequestEnvelope } from '../shared/types'
+import type { AppConfig, BotConfig, BotStatus, ContextMenuItem, GatewayEventEnvelope, MenuCommand, ReplyNotice, ServerRequestEnvelope } from '../shared/types'
+import { disposeOAuth, endMcp, openAuthorization, startMcp } from './authorization'
 import { BotConnection, friendlyError } from './bots'
 import { CONFIG_PATH, loadConfig, saveConfig } from './config'
 import { kanbanBoard, kanbanBoards, kanbanReply, kanbanTask } from './kanban'
+import { canvasColor, initializePreferences, openPreferences, preferences, sendToSettings } from './preferences'
 import { scanLocal, scanRemote, sshHosts } from './setup'
 import { closeTransports } from './transport'
 import { listWorkstreams } from './workstreams'
@@ -38,7 +40,7 @@ function createWindow() {
     title: 'HermesChan',
     titleBarStyle: 'hiddenInset',
     trafficLightPosition: { x: 16, y: 18 },
-    backgroundColor: nativeTheme.shouldUseDarkColors ? '#17151c' : '#faf8f4',
+    backgroundColor: canvasColor(),
     webPreferences: {
       preload: path.join(import.meta.dirname, '../preload/index.cjs'),
       contextIsolation: true,
@@ -46,6 +48,10 @@ function createWindow() {
     }
   })
 
+  win.webContents.on('render-process-gone', disposeOAuth)
+  win.webContents.on('did-start-navigation', (_e, _url, inPlace, main) => {
+    if (main && !inPlace) disposeOAuth()
+  })
   win.webContents.setWindowOpenHandler(({ url }) => {
     void shell.openExternal(url)
     return { action: 'deny' }
@@ -64,9 +70,16 @@ function createWindow() {
 function startBots() {
   for (const bot of config.bots) {
     const conn = new BotConnection(bot, {
-      event: (e: GatewayEventEnvelope) => send('hermes:event', e),
+      event: (e: GatewayEventEnvelope) => {
+        send('hermes:event', e)
+        if (e.event.type === 'connection.update' && e.event.payload?.owner?.type === 'account')
+          sendToSettings('hermes:event', e)
+      },
       request: (r: ServerRequestEnvelope) => send('hermes:request', r),
-      status: (s: BotStatus) => send('hermes:status', s)
+      status: (s: BotStatus) => {
+        send('hermes:status', s)
+        sendToSettings('hermes:status', s)
+      }
     })
     bots.set(bot.id, conn)
     conn.start()
@@ -96,11 +109,13 @@ ipcMain.handle('setup:ssh-hosts', () => sshHosts())
 ipcMain.handle('setup:save', async (_e, next: BotConfig[]) => {
   if (DEMO) return
   // Stop every current connection (and SSH masters of hosts we drop), save, start fresh, repaint.
+  disposeOAuth()
   const oldHosts = new Set(config.bots.flatMap(b => (b.transport.kind === 'ssh' ? [b.transport.host] : [])))
   for (const b of bots.values()) b.stop()
   bots.clear()
   config = { ...config, bots: next }
   saveConfig(config)
+  sendToSettings('preferences:config', config)
   const keep = new Set(next.flatMap(b => (b.transport.kind === 'ssh' ? [b.transport.host] : [])))
   await closeTransports([...oldHosts].filter(h => !keep.has(h)))
   startBots()
@@ -114,13 +129,25 @@ ipcMain.handle('hermes:reorder-bots', (_e, ids: string[]) => {
   }
   config = { ...config, bots: [...config.bots].sort((a, b) => rank(a.id) - rank(b.id)) }
   saveConfig(config)
+  sendToSettings('preferences:config', config)
 })
 ipcMain.handle('hermes:config-path', () => CONFIG_PATH)
 ipcMain.handle('hermes:statuses', () => [...bots.values()].map(b => b.status))
+ipcMain.handle('hermes:authorize', (_e, url: string) => openAuthorization(url))
+ipcMain.handle('hermes:mcp-start', (_e, botId: string, name: string) => {
+  const bot = bots.get(botId)
+  if (!bot) throw Error('Unknown bot')
+  return startMcp(bot, name)
+})
+ipcMain.handle('hermes:mcp-end', (_e, botId: string, name: string, sessionId: string, cancel: boolean) => endMcp(botId, name, sessionId, cancel))
+app.on('before-quit', disposeOAuth)
 ipcMain.handle('hermes:request', (_e, botId: string, method: string, params: Record<string, unknown>) => {
   const conn = bots.get(botId)
   if (!conn) throw new Error(`unknown bot ${botId}`)
-  return conn.request(method, params)
+  return conn.request(method, params).then(result => {
+    if (method === 'profiles.configure') send('preferences:saved', botId)
+    return result
+  })
 })
 ipcMain.handle('hermes:upload-image', async (_e, botId: string, dataUrl: string, filename: string) => {
   const conn = bots.get(botId)
@@ -210,7 +237,9 @@ ipcMain.handle('hermes:desktop-model-prefs', () => {
   }
 })
 ipcMain.handle('hermes:respond', (_e, botId: string, id: string, result: Record<string, unknown>) => {
-  bots.get(botId)?.respond(id, result)
+  const bot = bots.get(botId)
+  if (!bot) throw Error('Unknown bot')
+  bot.respond(id, result)
 })
 /** Reconnect one bot, or every bot that isn't online. */
 const reconnect = (botId?: string) =>
@@ -225,15 +254,15 @@ ipcMain.handle('hermes:reconnect', (_e, botId?: string) => reconnect(botId))
 const notices = new Set<Notification>()
 
 ipcMain.on('hermes:notify', (_e, n: ReplyNotice) => {
-  if (!win || win.isFocused()) return
+  if (!preferences.notifications || !win || win.isDestroyed() || win.isFocused()) return
   app.dock?.bounce('informational')
   if (!Notification.isSupported()) return
-  const note = new Notification({ title: n.title, subtitle: n.subtitle, body: n.body })
+  const note = new Notification({ title: n.title, subtitle: preferences.previews ? n.subtitle : undefined, body: preferences.previews ? n.body : 'New reply' })
   notices.add(note)
   const drop = () => notices.delete(note)
   note.on('click', () => {
     drop()
-    if (!win) return
+    if (!win || win.isDestroyed()) return
     if (win.isMinimized()) win.restore()
     win.show()
     win.focus()
@@ -247,12 +276,51 @@ ipcMain.on('hermes:open-external', (_e, url: string) => {
 })
 
 app.setName('HermesChan')
-nativeTheme.themeSource = 'system'
+function menuCommand(command: MenuCommand) {
+  return () => {
+    if (!win || win.isDestroyed()) createWindow()
+    const main = win!
+    if (main.isMinimized()) main.restore()
+    main.show()
+    main.focus()
+    const deliver = () => main.webContents.send('app:command', command)
+    if (main.webContents.isLoading()) main.webContents.once('did-finish-load', deliver)
+    else deliver()
+  }
+}
+
+function installMenu() {
+  Menu.setApplicationMenu(Menu.buildFromTemplate([
+    { label: app.name, submenu: [
+      { role: 'about' },
+      { type: 'separator' },
+      { label: 'Settings…', accelerator: 'Cmd+,', click: () => openPreferences() },
+      { label: 'Manage Bots…', click: menuCommand('manage-bots') },
+      { type: 'separator' },
+      { role: 'services' },
+      { type: 'separator' },
+      { role: 'hide' }, { role: 'hideOthers' }, { role: 'unhide' },
+      { type: 'separator' },
+      { role: 'quit' }
+    ] },
+    { label: 'File', submenu: [
+      { label: 'New Chat', accelerator: 'Cmd+N', click: menuCommand('new-chat') },
+      { label: 'Search Chats', accelerator: 'Cmd+K', click: menuCommand('search') },
+      { type: 'separator' }, { role: 'close' }
+    ] },
+    { role: 'editMenu' }, { role: 'viewMenu' }, { role: 'windowMenu' },
+    { role: 'help', submenu: [
+      { label: 'HermesChan Help', click: () => { void shell.openExternal('https://github.com/apoorvlathey/hermes-chan#readme') } }
+    ] }
+  ]))
+}
 
 /** build/icon.png, relative to out/main/ (dev and `pnpm start`). Packaged builds use build/icon.icns. */
 const ICON_PATH = path.join(import.meta.dirname, '../../build/icon.png')
 
 app.whenReady().then(() => {
+  initializePreferences(DEMO ? DEMO_Q : undefined)
+  if (process.platform === 'darwin') installMenu()
   // After sleep or a lock, SSH links are usually dead; rebuild the ones that didn't come back.
   const nudge = () => setTimeout(() => void reconnect(), 3000)
   powerMonitor.on('resume', nudge)
@@ -262,7 +330,7 @@ app.whenReady().then(() => {
   startBots()
   createWindow()
   app.on('activate', () => {
-    if (BrowserWindow.getAllWindows().length === 0) createWindow()
+    if (!win || win.isDestroyed()) createWindow()
   })
 })
 
