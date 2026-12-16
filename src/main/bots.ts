@@ -57,7 +57,8 @@ export class BotConnection {
           throw err
         }
       },
-      source: 'tui',
+      source: 'gui',
+      replySurface: 'desktop',
       client: { name: 'hermes-chan', version: app.getVersion() },
       onLifecycle: line => console.log(`[${bot.id}] ${line}`)
     })
@@ -65,6 +66,8 @@ export class BotConnection {
 
     gw.on('event', (event: GatewayEventEnvelope['event']) => {
       if (gw !== this.gw) return
+      if (event.type === 'request.cancel' && event.payload?.id) this.pending.delete(event.payload.id)
+      if (event.type === 'gateway.reconnecting' || event.type === 'gateway.disconnected') this.pending.clear()
       if (event.type === 'gateway.ready') {
         // Advertise that we answer approval / clarify prompts; without it the gateway treats this
         // socket as a client that can't, and routes them elsewhere.
@@ -128,11 +131,25 @@ export class BotConnection {
       if (['session.list', 'profiles.list', 'profiles.get_asset'].includes(method)) {
         return await this.read('sidebar', method, params)
       }
+      // The shared owner can serve multiple profiles. Account and MCP RPCs
+      // have no chat id to select one. Pin them to this bot on every call.
+      const account = (params.owner as {type?: string})?.type === 'account'
+      if (account || method === 'mcp.catalog' || method.startsWith('mcp.servers.') ||
+          (method.startsWith('connectors.') && !params.owner)) {
+        params = { ...params, profile: this.bot.transport.profile }
+      }
       const res = await this.gw.request(method, params)
       if (this.status.state !== 'ready') this.setStatus('ready')
       return res
     } catch (err) {
       const e = err as Error & { code?: number; data?: unknown }
+      // Avoid putting credentials, OAuth codes, or links from gateway
+      // diagnostics into Electron's rejected IPC logs.
+      if (/^(connection\.|connectors\.|mcp\.servers\.)/.test(method)) {
+        const d = e.data as {reason?: string; data?: {reason?: string}} | undefined
+        const reason = (d?.reason ?? d?.data?.reason)?.toLowerCase() === 'unknown_operation' ? 'unknown_operation' : undefined
+        throw Error(JSON.stringify({ message: 'Connection request failed', code: e.code, data: { reason } }))
+      }
       // Errors cross IPC as plain objects; keep the bits the UI reads.
       throw new Error(JSON.stringify({ message: e.message, code: e.code, data: e.data }))
     }
@@ -256,8 +273,7 @@ export class BotConnection {
 
   respond(id: string, result: Record<string, unknown>) {
     const req = this.pending.get(id)
-    if (!req) return
-    req.respond(result)
+    if (!req || req.respond(result) === false) throw Error('Request expired or disconnected')
     this.pending.delete(id)
   }
 

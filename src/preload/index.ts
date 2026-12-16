@@ -27,6 +27,17 @@ const unwrap = async <T>(p: Promise<T>): Promise<T> => {
 }
 
 const bridge: HermesBridge = {
+  openPreferences: target => ipcRenderer.invoke('preferences:open', target),
+  settingsReady: () => ipcRenderer.invoke('preferences:ready'),
+  onSettingsConfig: listen('preferences:config'),
+  onSettingsTarget: listen('preferences:target'),
+  onProfileSaved: listen('preferences:saved'),
+  preferences: () => ipcRenderer.invoke('preferences:get'),
+  savePreferences: next => ipcRenderer.invoke('preferences:save', next),
+  onMenuCommand: listen('app:command'),
+  openAuthorization: url => ipcRenderer.invoke('hermes:authorize', url),
+  startMcp: (bot, name) => ipcRenderer.invoke('hermes:mcp-start', bot, name),
+  endMcp: (bot, name, sessionId, cancel) => ipcRenderer.invoke('hermes:mcp-end', bot, name, sessionId, cancel),
   config: () => ipcRenderer.invoke('hermes:config'),
   configPath: () => ipcRenderer.invoke('hermes:config-path'),
   statuses: () => ipcRenderer.invoke('hermes:statuses'),

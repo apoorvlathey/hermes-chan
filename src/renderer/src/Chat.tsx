@@ -1,3 +1,4 @@
+import { ConnectionCard, useConnection } from './ConnectionCard'
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import ReactMarkdown, { defaultUrlTransform } from 'react-markdown'
 import rehypeHighlight from 'rehype-highlight'
@@ -28,11 +29,13 @@ import {
   profileNamer
 } from './store'
 import { BotDayDivider, BotTime, localDay } from './botChat'
+import { ConversationNavigator } from './ConversationNavigator'
 import { CodeBlock } from './CodeBlock'
-import { MediaAttachments } from './Attachments'
+import { useScrollEdges } from './useScrollEdges'
+import { hermes } from './bridge'
+import { ChatImage, GatewayImage, MediaAttachments } from './Attachments'
 import { splitMedia } from './mediaTags'
 import { BoardIcon, StatusIcon } from './Kanban'
-import { hermes } from './bridge'
 import { Highlighted } from './highlight'
 import { ModelPicker } from './ModelPicker'
 import { useSlashMenu } from './SlashMenu'
@@ -103,7 +106,8 @@ export const Markdown = memo(function Markdown({ text, botId }: { text: string; 
         rehypePlugins={REHYPE}
         urlTransform={urlTransform}
         components={{
-          pre: ({ children }) => <CodeBlock>{children}</CodeBlock>,
+          pre: CodeBlock,
+          img: ChatImage,
           a: ({ href, children }) => {
             const ref = parseSessionLink(href)
             if (ref) {
@@ -244,26 +248,9 @@ const diffClass = (l: string) =>
 
 /** The list scrolls on its own past a height; a fade at either end says there's more that way. */
 function ToolList({ children }: { children: React.ReactNode }) {
-  const ref = useRef<HTMLOListElement>(null)
-  const [edges, setEdges] = useState({ top: false, bottom: false })
-  const measure = () => {
-    const el = ref.current
-    if (!el) return
-    const top = el.scrollTop > 2
-    const bottom = el.scrollTop + el.clientHeight < el.scrollHeight - 2
-    setEdges(e => (e.top === top && e.bottom === bottom ? e : { top, bottom }))
-  }
-  useLayoutEffect(() => {
-    measure()
-    const el = ref.current
-    if (!el) return
-    const ro = new ResizeObserver(measure)
-    ro.observe(el)
-    for (const c of el.children) ro.observe(c)
-    return () => ro.disconnect()
-  })
+  const { ref, measure, className } = useScrollEdges<HTMLOListElement>()
   return (
-    <div className={`tool-list-wrap ${edges.top ? 'more-above' : ''} ${edges.bottom ? 'more-below' : ''}`}>
+    <div className={`tool-list-wrap ${className}`}>
       <ol className="tool-list" ref={ref} onScroll={measure}>
         {children}
       </ol>
@@ -674,8 +661,8 @@ function Message({ item, bot, bubbles = false }: { item: Item; bot: Bot; bubbles
       <div className="msg user" title={bubbles ? undefined : clock(item.ts)}>
         {item.images?.length || item.imagePaths?.length ? (
           <div className="sent-images">
-            {item.images?.map((src, i) => <img key={i} src={src} alt="" />)}
-            {item.imagePaths?.map(p => <GatewayImage key={p} botId={bot.id} path={p} />)}
+            {item.images?.map((src, i) => <ChatImage key={i} src={src} alt={`Image ${i + 1}`} />)}
+            {!item.images?.length && item.imagePaths?.map(p => <GatewayImage key={p} botId={bot.id} path={p} />)}
           </div>
         ) : null}
         {item.files?.length ? (
@@ -741,38 +728,6 @@ function Message({ item, bot, bubbles = false }: { item: Item; bot: Bot; bubbles
   return null
 }
 
-/** Images stored on a gateway, fetched once per path and cached for the session. */
-const imageCache = new Map<string, Promise<string>>()
-
-function GatewayImage({ botId, path }: { botId: string; path: string }) {
-  const [src, setSrc] = useState<string | null>(null)
-  const [failed, setFailed] = useState(false)
-  useEffect(() => {
-    const key = `${botId}:${path}`
-    let p = imageCache.get(key)
-    if (!p) {
-      p = hermes.readDataUrl(botId, path)
-      imageCache.set(key, p)
-      p.catch(() => imageCache.delete(key))
-    }
-    let live = true
-    p.then(d => live && setSrc(d)).catch(() => live && setFailed(true))
-    return () => {
-      live = false
-    }
-  }, [botId, path])
-  const name = path.split('/').pop() ?? 'image'
-  if (failed) {
-    return (
-      <span className="ref-chip" title={path}>
-        <span aria-hidden>🖼️</span>
-        {name.replace(/^dashboard_\d{8}_\d{6}_[0-9a-f]+_/, '')}
-      </span>
-    )
-  }
-  return src ? <img src={src} alt={name} title={name} /> : <span className="img-loading shimmer-box" title={name} />
-}
-
 const REF_ICON: Record<string, string> = { url: '🌐', file: '📄', folder: '📁', image: '🖼️', tool: '🔧', terminal: '⌨️' }
 
 function RefChip({ type, value }: { type: string; value: string }) {
@@ -791,70 +746,196 @@ function RefChip({ type, value }: { type: string; value: string }) {
   )
 }
 
-function Typing({ bot, status }: { bot: Bot; status?: string }) {
+function MessageStatus({ text, refresh = false }: { text: string; refresh?: boolean }) {
   return (
-    <div className="typing" style={{ ['--bot' as string]: bot.color }}>
-      <span className="typing-dots">
+    <div className={refresh ? 'typing history-refresh' : 'typing'} role="status">
+      <span className="typing-dots" aria-hidden>
         <i />
         <i />
         <i />
       </span>
-      <span className="typing-text">{status || `${bot.name} is thinking`}</span>
+      <span className="typing-text">{text}</span>
     </div>
   )
 }
 
-function PromptCard({ prompt, bot }: { prompt: Prompt; bot: Bot }) {
-  const [answer, setAnswer] = useState('')
-  if (prompt.kind === 'approval') {
-    const choices = prompt.choices?.length ? prompt.choices : ['once', 'session', 'always', 'deny']
-    const label: Record<string, string> = { once: 'Allow once', session: 'Allow for this chat', always: 'Always allow', deny: 'Deny' }
-    return (
-      <div className="prompt-card" style={{ ['--bot' as string]: bot.color }}>
-        <div className="prompt-head">✋ {bot.name} wants to run something</div>
-        {prompt.description && <div className="prompt-desc">{prompt.description}</div>}
-        {prompt.command && <pre className="prompt-cmd">{prompt.command}</pre>}
-        <div className="prompt-actions">
-          {choices.map(c => (
-            <button key={c} className={c === 'deny' ? 'ghost' : c === 'once' ? 'primary' : ''} onClick={() => void answerPrompt(prompt, c)}>
-              {label[c] ?? c}
-            </button>
-          ))}
-        </div>
-      </div>
-    )
+function PromptCard({ prompt: p, bot }: { prompt: Prompt; bot: Bot }) {
+  const transport = useStore(s => s.config?.bots.find(b => b.id === bot.id)?.transport)
+  const f = p.fields ?? {}
+  const send = (answer: string | Record<string, unknown>) => void answerPrompt(p, answer)
+  const scope = [
+    bot.name,
+    transport?.kind === 'ssh' && transport.host,
+    transport?.profile !== bot.name && transport?.profile
+  ]
+    .filter(Boolean)
+    .join(' · ')
+  const sandbox = ['access', 'network'].includes(f.kind)
+  const labels: Record<string, string> = {
+    once: sandbox ? 'Allow until sandbox stops' : 'Allow once',
+    session: 'Allow for this chat',
+    always: 'Always allow',
+    deny: 'Deny'
   }
-  const questions = prompt.questions ?? [{ qid: 'q', question: prompt.question ?? '', choices: prompt.choices }]
-  const q = questions[0]!
-  const submit = (value: string) => {
-    if (!value.trim()) return
-    void answerPrompt(prompt, prompt.questions ? { [q.qid]: value } : value)
-  }
+  const login = p.method === 'vault.save_login'
+  const questions = p.questions ?? []
   return (
     <div className="prompt-card" style={{ ['--bot' as string]: bot.color }}>
-      <div className="prompt-head">💭 {bot.name} has a question</div>
-      <div className="prompt-desc">{q.question}</div>
-      {q.choices?.length ? (
-        <div className="prompt-actions">
-          {q.choices.map(c => (
-            <button key={c} onClick={() => submit(c)}>
-              {c}
-            </button>
-          ))}
+      <div className="prompt-head">{scope}</div>
+      {p.error && (
+        <div className="prompt-desc" role="alert">
+          {p.error}
         </div>
-      ) : null}
-      <form
-        className="prompt-form"
-        onSubmit={e => {
-          e.preventDefault()
-          submit(answer)
-        }}
-      >
-        <input autoFocus value={answer} onChange={e => setAnswer(e.target.value)} placeholder="Type an answer" />
-        <button className="primary" type="submit">
-          Reply
-        </button>
-      </form>
+      )}
+      <fieldset disabled={p.busy} className="prompt-fields">
+        {p.kind === 'approval' ? (
+          <>
+            <div className="prompt-desc">{p.description || 'Permission requested'}</div>
+            {p.command && <pre className="prompt-cmd">{p.command}</pre>}
+            {p.risk && <div className="prompt-desc">{p.risk}</div>}
+            <div className="prompt-actions">
+              {p.choices?.map(c => (
+                <button key={c} className={c === 'deny' ? 'ghost' : ''} onClick={() => send(c)}>
+                  {labels[c]}
+                </button>
+              ))}
+            </div>
+          </>
+        ) : p.kind === 'value' ? (
+          <form
+            autoComplete="off"
+            onSubmit={e => {
+              e.preventDefault()
+              const data = new FormData(e.currentTarget)
+              e.currentTarget.reset()
+              send(login ? JSON.stringify(Object.fromEntries(data)) : String(data.get('password')))
+            }}
+          >
+            <div className="prompt-desc">
+              {[p.method, f.env_var, f.prompt, f.origin, f.site, f.hint, f.display_name, f.profile_key]
+                .filter(Boolean)
+                .join(' · ')}
+            </div>
+            {f.command && <pre className="prompt-cmd">{f.command}</pre>}
+            <div className="prompt-form">
+              {login && <input required name="identifier" placeholder="Login" />}
+              <input
+                required
+                name="password"
+                type="password"
+                autoComplete="new-password"
+                placeholder="Private value"
+              />
+              <button>{login ? 'Save login' : 'Send to profile'}</button>
+              <button type="button" className="ghost" onClick={() => send('')}>
+                Decline
+              </button>
+            </div>
+          </form>
+        ) : p.kind === 'setup' ? (
+          <>
+            <div className="prompt-desc">{f.question || f.beat}</div>
+            {f.beat === 'name' && (
+              <form
+                className="prompt-form"
+                onSubmit={e => {
+                  e.preventDefault()
+                  send({ answer: { name: new FormData(e.currentTarget).get('name') } })
+                }}
+              >
+                <input required name="name" defaultValue={f.card.suggested} />
+                <button>Confirm</button>
+              </form>
+            )}
+            <div className="prompt-actions">
+              {f.card?.options?.map((o: { id: string; label: string }) => (
+                <button key={o.id} onClick={() => send({ answer: { [f.beat]: o.id } })}>
+                  {o.label}
+                </button>
+              ))}
+              {f.beat === 'connectors' && (
+                <button onClick={() => openBotSettings(bot.id, 'connections')}>Manage connections</button>
+              )}
+              <button onClick={() => send({})}>Skip</button>
+            </div>
+          </>
+        ) : (
+          <form
+            onSubmit={e => {
+              e.preventDefault()
+              const data = new FormData(e.currentTarget)
+              const answers = Object.fromEntries(
+                questions.map(({ qid, multi_select }, i) => {
+                  const values = data
+                    .getAll(String(i))
+                    .map(String)
+                    .map(s => s.trim())
+                    .filter(Boolean)
+                  return [
+                    qid,
+                    Object.hasOwn(f.answers ?? {}, qid)
+                      ? f.answers[qid]
+                      : values.length
+                        ? multi_select
+                          ? JSON.stringify(values)
+                          : values[0]
+                        : null
+                  ]
+                })
+              )
+              send(p.requestId ? { answers } : answers.q || '')
+            }}
+          >
+            {questions.map((q, i) => (
+              <div key={q.qid}>
+                <div className="prompt-desc">{q.question}</div>
+                {Object.hasOwn(f.answers ?? {}, q.qid) ? (
+                  <p>{f.answers[q.qid] || 'Skipped'}</p>
+                ) : (
+                  <>
+                    <div className="prompt-actions">
+                      {q.choices?.map(c => (
+                        <label key={c}>
+                          <input
+                            type={q.multi_select ? 'checkbox' : 'radio'}
+                            name={String(i)}
+                            value={c}
+                            onChange={e => {
+                              const input = e.currentTarget.form?.querySelector<HTMLInputElement>(
+                                'input:not([type])[name="' + i + '"]'
+                              )
+                              if (!q.multi_select && input) input.value = ''
+                            }}
+                          />
+                          {c}
+                        </label>
+                      ))}
+                    </div>
+                    <div className="prompt-form">
+                      <input
+                        name={String(i)}
+                        placeholder="Type an answer"
+                        onChange={e => {
+                          if (!q.multi_select && e.target.value)
+                            e.currentTarget.form
+                              ?.querySelectorAll<HTMLInputElement>('input[type=radio][name="' + i + '"]')
+                              .forEach(r => (r.checked = false))
+                        }}
+                      />
+                    </div>
+                  </>
+                )}
+              </div>
+            ))}
+            <div className="prompt-actions">
+              <button className="primary">Reply</button>
+              <button type="button" onClick={() => send(p.requestId ? {} : '')}>
+                Skip
+              </button>
+            </div>
+          </form>
+        )}
+      </fieldset>
     </div>
   )
 }
@@ -950,11 +1031,16 @@ function Composer({ bot, running, disabled }: { bot: Bot; running: boolean; disa
     return () => window.removeEventListener(FILES_EVENT, on)
   }, [])
 
-  const canSend = (!!text.trim() || drafts.length > 0) && !disabled
+  const awaitingSession = useStore(s => {
+    const key = focusedKey(s)
+    const thread = key && s.threads[key]
+    return !thread || (!!thread.rootId && !thread.liveId)
+  })
+  const canSend = (!!text.trim() || drafts.length > 0) && !disabled && !awaitingSession
 
   const submit = (override?: string) => {
     const body = override ?? text
-    if ((!body.trim() && !drafts.length) || disabled) return
+    if ((!body.trim() && !drafts.length) || disabled || awaitingSession) return
     void send(body, drafts)
     setText('')
     setDrafts([])
@@ -990,7 +1076,7 @@ function Composer({ bot, running, disabled }: { bot: Bot; running: boolean; disa
             {drafts.map(d => (
               <div key={d.id} className={`draft ${d.kind}`} title={`${d.name} · ${prettySize(d.size)}`}>
                 {d.kind === 'image' ? (
-                  <img src={d.dataUrl} alt={d.name} />
+                  <ChatImage src={d.dataUrl} alt={d.name} />
                 ) : (
                   <>
                     <span className="draft-icon">{FILE_ICON(d.name)}</span>
@@ -1119,26 +1205,48 @@ export function Chat() {
   const botId = view.kind === 'session' ? thread?.botId : view.botId
   const bot = useStore(s => (botId ? s.bots[botId] : undefined))
   const status = useStore(s => (botId ? s.statuses[botId]?.state : undefined))
-  const prompts = useStore(s => s.prompts.filter(p => p.botId === botId && (!thread?.liveId || p.sessionId === thread.liveId || !p.sessionId)))
+  const prompts = useStore(s => s.prompts.filter(p => p.botId === botId && (p.sessionId === thread?.liveId || !p.sessionId)))
+  const op = useConnection(botId, thread?.liveId)
+  const transport = useStore(s => s.config?.bots.find(b => b.id === botId)?.transport)
+  const ownerLabel = [bot?.name,transport?.kind === 'ssh' && transport.host,transport?.profile !== bot?.name && transport?.profile].filter(Boolean).join(' · ')
+  const waiting = (op && !op.settled) || prompts.length > 0
   const greeting = useMemo(() => GREETINGS[Math.floor(Math.random() * GREETINGS.length)], [key])
 
   const scroller = useRef<HTMLDivElement>(null)
   const stick = useRef(true)
+  const [away, setAway] = useState(false)
   const [dragging, setDragging] = useState(false)
   const dragDepth = useRef(0)
 
   const blocks = useMemo(() => toBlocks(thread?.items ?? []), [thread?.items])
+  const turns = useMemo(() => blocks.flatMap(b => {
+    if (b.kind !== 'item' || b.item.kind !== 'user') return []
+    const { id, text, files } = b.item
+    return [{ id, label: plainQuote(text.slice(0, 500)) || files?.join(', ') || 'Image' }]
+  }), [blocks])
   // The chat-app layout is for a bot's forever Bot Chat only; sessions keep the document layout.
   const bubbles = view.kind === 'bot' || !!thread?.isBotChat
 
   useLayoutEffect(() => {
     stick.current = true
+    setAway(false)
   }, [key])
 
   useLayoutEffect(() => {
     const el = scroller.current
     if (el && stick.current) el.scrollTop = el.scrollHeight
-  }, [blocks, thread?.thinking, prompts.length, key])
+  }, [blocks, thread?.thinking, thread?.loading, prompts.length, op?.op_id, key])
+
+  // Image thumbnails can resize cached messages after the first paint.
+  useLayoutEffect(() => {
+    const el = scroller.current
+    if (!thread?.loading || !el?.firstElementChild) return
+    const observer = new ResizeObserver(() => {
+      if (stick.current) el.scrollTop = el.scrollHeight
+    })
+    observer.observe(el.firstElementChild)
+    return () => observer.disconnect()
+  }, [key, thread?.loading])
 
   if (!bot) return <div className="boot">Waking the bots…</div>
 
@@ -1196,54 +1304,68 @@ export function Chat() {
         <WorkstreamsToggle />
       </header>
 
-      <div
-        className="scroller"
-        ref={scroller}
-        onScroll={e => {
-          const el = e.currentTarget
-          stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80
-        }}
-      >
-        <div className={`thread ${bubbles ? 'bot-bubbles' : ''}`}>
-          {thread?.loading && <ChatSkeleton bubbles={bubbles} />}
-          {thread?.error && <div className="note error">{thread.error}</div>}
+      <div className="chat-history">
+        <div
+          className="scroller"
+          ref={scroller}
+          onScroll={e => {
+            const el = e.currentTarget
+            stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80
+            setAway(!stick.current)
+          }}
+        >
+          <div className={`thread ${bubbles ? 'bot-bubbles' : ''}`}>
+            {thread?.error && <div className="note error">{thread.error}</div>}
 
-          {isNew && (
-            <div className="hello">
-              <Avatar bot={bot} size={84} className="wiggle" />
-              <h2>{view.kind === 'bot' ? `Say hi to ${bot.name}` : greeting}</h2>
-              {bot.description && <p>{bot.description}</p>}
-              {view.kind === 'new' && <NewChatPicker botId={bot.id} />}
-            </div>
-          )}
+            {isNew && (
+              <div className="hello">
+                <Avatar bot={bot} size={84} className="wiggle" />
+                <h2>{view.kind === 'bot' ? `Say hi to ${bot.name}` : greeting}</h2>
+                {bot.description && <p>{bot.description}</p>}
+                {view.kind === 'new' && <NewChatPicker botId={bot.id} />}
+              </div>
+            )}
 
-          {(() => {
-            // Bot Chats: a divider wherever the local calendar day changes (undated rows don't break a day).
-            let lastDay: string | null = null
-            return blocks.map((b, i) => {
-              const ts = b.kind === 'tools' ? b.ts : b.item.ts
-              const day = bubbles ? localDay(ts) : null
-              const divider = day && day !== lastDay ? <BotDayDivider key={`day-${day}-${i}`} ts={ts!} /> : null
-              if (day) lastDay = day
-              const node =
-                b.kind === 'tools' ? (
-                  <ToolGroup key={b.id} tools={b.tools} live={!!thread?.running && i === blocks.length - 1} />
-                ) : (
-                  <Message key={b.item.id} item={b.item} bot={bot} bubbles={bubbles} />
-                )
-              return divider ? [divider, node] : node
-            })
-          })()}
+            {(() => {
+              // Bot Chats: a divider wherever the local calendar day changes (undated rows don't break a day).
+              let lastDay: string | null = null
+              return blocks.map((b, i) => {
+                const ts = b.kind === 'tools' ? b.ts : b.item.ts
+                const day = bubbles ? localDay(ts) : null
+                const divider = day && day !== lastDay ? <BotDayDivider key={`day-${day}-${i}`} ts={ts!} /> : null
+                if (day) lastDay = day
+                const node =
+                  b.kind === 'tools' ? (
+                    <ToolGroup key={b.id} tools={b.tools} live={!!thread?.running && !waiting && i === blocks.length - 1} />
+                  ) : (
+                    <Message key={b.item.id} item={b.item} bot={bot} bubbles={bubbles} />
+                  )
+                return divider ? [divider, node] : node
+              })
+            })()}
 
-          {thread?.running && !lastIsStreaming && <Typing bot={bot} status={thread.status} />}
+            {thread?.loading && !blocks.length && !thread.running && status !== 'error' && (
+              <ChatSkeleton bubbles={bubbles} />
+            )}
+            {thread?.running && !waiting && !lastIsStreaming && <MessageStatus text={thread.status || `${bot.name} is thinking`} />}
 
-          {prompts.map(p => (
-            <PromptCard key={p.key} prompt={p} bot={bot} />
-          ))}
+            {op && <ConnectionCard key={JSON.stringify([botId,op.sid,op.op_id])} op={op} name={ownerLabel}/>}
+            {prompts.map(p => (
+              <PromptCard key={p.key} prompt={p} bot={bot} />
+            ))}
+          </div>
         </div>
+        <ConversationNavigator key={key} scroller={scroller} prompts={turns} />
       </div>
 
       {status && status !== 'ready' && <OfflineBanner bot={bot} />}
+      {thread?.loading && blocks.length > 0 && !thread.running && status === 'ready' && (
+        <MessageStatus refresh text="Fetching latest messages…" />
+      )}
+      {waiting && away && <button className="prompt-jump" onClick={() => {
+        const el = scroller.current
+        if (el) el.scrollTop = el.scrollHeight
+      }}>↓ {op && !op.settled ? 'Connection pending' : 'Response needed'}</button>}
       <Composer bot={bot} running={!!thread?.running} disabled={status !== 'ready'} />
     </div>
   )

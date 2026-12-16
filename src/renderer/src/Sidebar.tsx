@@ -1,3 +1,4 @@
+import { useConnection } from './ConnectionCard'
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 
 import { Avatar } from './Avatar'
@@ -177,8 +178,11 @@ interface DragProps {
 function SessionItem({ row, drag }: { row: SessionRow; drag: DragProps }) {
   const bot = useStore(s => s.bots[row.botId])
   const active = useStore(s => (s.view?.kind === 'session' || s.view?.kind === 'new') && s.view.key === row.key)
-  const unread = useStore(s => isUnread(row.key, row.lastActive, s))
+  const unread = useStore(s => isUnread(row.key, s))
   const running = useStore(s => s.threads[row.key]?.running ?? row.running)
+  const sid = useStore(s => s.threads[row.key]?.liveId ?? row.resumeId)
+  const op = useConnection(row.botId,sid)
+  const waiting = useStore(s => s.prompts.some(p=>p.botId===row.botId && p.sessionId===sid)) || (op && !op.settled)
   const title = row.title || row.preview || 'Untitled chat'
   const [editing, setEditing] = useState(false)
   const [failed, setFailed] = useState(false)
@@ -241,7 +245,7 @@ function SessionItem({ row, drag }: { row: SessionRow; drag: DragProps }) {
       <span className="session-dot" style={{ background: bot?.color }} />
       <span className="session-title">{title}</span>
       {row.pinError && <span role="alert" className="model-error">{row.pinError}</span>}
-      {running ? <span className="session-spinner" /> : <span className="session-time">{ago(row.lastActive)}</span>}
+      {waiting ? <span className="session-action" title="Response needed">!</span> : running ? <span className="session-spinner" /> : <span className="session-time">{ago(row.lastActive)}</span>}
       {unread && <span className="session-unread" />}
       <button
         className="session-pin"

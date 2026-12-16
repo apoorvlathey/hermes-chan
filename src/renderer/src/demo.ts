@@ -400,13 +400,10 @@ const providerOf = (model: string) => (model.startsWith('gpt') ? 'openai-codex' 
 
 function seedLocalState() {
   try {
-    const seen: Record<string, number> = {}
-    for (const r of ROWS) seen[`${r.bot}:${r.id}`] = r.last
-    for (const b of BOTS) seen[`${b.id}:${BOT_CHAT(b.id)}`] = Date.now() / 1000
-    // Something new from Pixel's Bot Chat and in one chat, so the dots show.
-    seen[`pixel:${BOT_CHAT('pixel')}`] = at(0, 9, 0)
-    seen['pixel:hero'] = minsAgo(30)
-    localStorage.setItem('hermes-chan.seen.v1', JSON.stringify(seen))
+    localStorage.setItem('hermes-chan.replies.v1', JSON.stringify({
+      [`pixel:${BOT_CHAT('pixel')}`]: { unread: true },
+      'pixel:hero': { unread: true }
+    }))
     localStorage.setItem('hermes-chan.pinOrder.v1', JSON.stringify(['atlas:lisbon', 'pixel:newsletter']))
     localStorage.setItem('hermes-chan.prefs.v1', JSON.stringify({ lastBot: 'atlas', showRoutine: false }))
   } catch {
@@ -521,6 +518,7 @@ export function demoBridge(real: HermesBridge): HermesBridge {
         return { data: avatar(b.color, b.emoji) }
       case 'session.list':
         return { sessions: params.scope === 'stored' ? ROWS.filter(r => r.bot === id).map(sessionRow) : [], scope: params.scope ?? 'live' }
+      case 'session.history':
       case 'session.resume': {
         const sid = String(params.session_id)
         // A short, realistic wait so the loading skeleton shows; `localStorage['hermes-chan.demoLatency']`

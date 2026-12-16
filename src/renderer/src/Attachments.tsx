@@ -1,9 +1,11 @@
 /** What a bot attached to its reply (`MEDIA:` tags): images inline (click for full size), audio and
  *  video players that load on demand, text files that open in a preview, and anything else as a file
  *  you can save to Downloads. Files live on the bot's machine and come through its gateway. */
-import { useEffect, useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 
 import { hermes } from './bridge'
+import { useStore } from './store'
 import { Markdown } from './Chat'
 import { extOf, mediaKind, nameOf, type MediaKind } from './mediaTags'
 
@@ -21,9 +23,11 @@ export function gatewayFile(botId: string, path: string): Promise<string> {
 }
 
 function useFile(botId: string, path: string, enabled = true) {
+  // A cached transcript can mount before its gateway is connected.
+  const ready = useStore(s => s.statuses[botId]?.state === 'ready')
   const [state, setState] = useState<{ src?: string; error?: string }>({})
   useEffect(() => {
-    if (!enabled) return
+    if (!enabled || !ready) return
     let live = true
     gatewayFile(botId, path)
       .then(src => live && setState({ src }))
@@ -31,12 +35,11 @@ function useFile(botId: string, path: string, enabled = true) {
     return () => {
       live = false
     }
-  }, [botId, path, enabled])
+  }, [botId, path, enabled, ready])
   return state
 }
 
 export function MediaAttachments({ botId, paths }: { botId: string; paths: string[] }) {
-  const [viewing, setViewing] = useState<string | null>(null)
   const images = paths.filter(p => mediaKind(p) === 'image')
   const others = paths.filter(p => mediaKind(p) !== 'image')
   return (
@@ -44,25 +47,63 @@ export function MediaAttachments({ botId, paths }: { botId: string; paths: strin
       {images.length > 0 && (
         <div className={`media-images ${images.length > 1 ? 'grid' : ''}`}>
           {images.map(p => (
-            <MediaImage key={p} botId={botId} path={p} onOpen={() => setViewing(p)} />
+            <MediaImage key={p} botId={botId} path={p} />
           ))}
         </div>
       )}
       {others.map(p => (
         <MediaFile key={p} botId={botId} path={p} kind={mediaKind(p)} />
       ))}
-      {viewing && <Viewer botId={botId} path={viewing} onClose={() => setViewing(null)} />}
     </div>
   )
 }
 
-function MediaImage({ botId, path, onOpen }: { botId: string; path: string; onOpen: () => void }) {
+type GatewayFile = { botId: string; path: string }
+
+export function GatewayImage({ botId, path }: GatewayFile) {
+  const { src, error } = useFile(botId, path)
+  const name = path.split('/').pop() ?? 'image'
+  if (error) {
+    return (
+      <span className="ref-chip" title={path}>
+        <span aria-hidden>🖼️</span>
+        {name.replace(/^dashboard_\d{8}_\d{6}_[0-9a-f]+_/, '')}
+      </span>
+    )
+  }
+  return src ? <ChatImage src={src} alt={name} file={{ botId, path }} /> : <span className="img-loading shimmer-box" title={name} />
+}
+
+function MediaImage({ botId, path }: GatewayFile) {
   const { src, error } = useFile(botId, path)
   if (error) return <MediaFile botId={botId} path={path} kind="image" note={error} />
+  if (!src) return <span className="media-img-loading shimmer-box" />
+  return <ChatImage src={src} alt={nameOf(path)} file={{ botId, path }} className="media-img" />
+}
+
+export function ChatImage({ src, alt, title, file, className = 'chat-image' }: {
+  src?: string
+  alt?: string
+  title?: string
+  file?: GatewayFile
+  className?: string
+}) {
+  const [open, setOpen] = useState(false)
+  if (!src) return alt || null
+  const name = alt || title || 'Image'
   return (
-    <button className="media-img" onClick={onOpen} disabled={!src} title={`${nameOf(path)} · click to enlarge`}>
-      {src ? <img src={src} alt={nameOf(path)} /> : <span className="media-img-loading shimmer-box" />}
-    </button>
+    <>
+      <button type="button" className={className} title={title || `${name} · click to enlarge`}
+        aria-haspopup="dialog" onClick={e => {
+          // A Markdown image may also be wrapped in a link.
+          e.preventDefault()
+          e.stopPropagation()
+          setOpen(true)
+        }}>
+        <img src={src} alt={name} />
+      </button>
+      {open && createPortal(<Viewer src={src} name={name} file={file} onClose={() => setOpen(false)} />, document.body)}
+    </>
   )
 }
 
@@ -157,35 +198,38 @@ function TextPreview({ botId, dataUrl, markdown }: { botId: string; dataUrl: str
   return <div className="media-text">{markdown ? <Markdown text={text} botId={botId} /> : <pre>{text}</pre>}</div>
 }
 
-/** An image at full size over the app; Esc or a click outside closes it. */
-function Viewer({ botId, path, onClose }: { botId: string; path: string; onClose: () => void }) {
-  const { src } = useFile(botId, path)
+/** Native modal focus handling returns keyboard users to the original thumbnail. */
+function Viewer({ src, name, file, onClose }: {
+  src: string
+  name: string
+  file?: GatewayFile
+  onClose: () => void
+}) {
+  const dialog = useRef<HTMLDialogElement>(null)
   const [saved, setSaved] = useState(false)
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault()
-        e.stopPropagation()
-        onClose()
-      }
-    }
-    window.addEventListener('keydown', onKey, true)
-    return () => window.removeEventListener('keydown', onKey, true)
-  }, [onClose])
+  useLayoutEffect(() => {
+    const el = dialog.current!
+    el.showModal()
+    return () => el.close()
+  }, [])
   return (
-    <div className="media-viewer" onMouseDown={e => e.target === e.currentTarget && onClose()}>
+    <dialog ref={dialog} className="media-viewer" aria-label={name} onClose={onClose}
+      onClick={e => {
+        e.stopPropagation()
+        if (e.target === e.currentTarget) dialog.current?.close()
+      }}>
       <div className="media-viewer-bar">
-        <span className="media-viewer-name" title={path}>
-          {nameOf(path)}
-        </span>
-        <button className="media-btn" onClick={() => void hermes.saveFile(botId, path).then(() => setSaved(true))}>
-          {saved ? 'Saved' : 'Save'}
-        </button>
-        <button className="media-btn" onClick={onClose} title="Close (Esc)">
+        <span className="media-viewer-name" title={file?.path ?? name}>{name}</span>
+        {file && (
+          <button className="media-btn" onClick={() => void hermes.saveFile(file.botId, file.path).then(() => setSaved(true))}>
+            {saved ? 'Saved' : 'Save'}
+          </button>
+        )}
+        <button className="media-btn" onClick={() => dialog.current?.close()} title="Close (Esc)">
           Close
         </button>
       </div>
-      {src && <img src={src} alt={nameOf(path)} onMouseDown={e => e.stopPropagation()} />}
-    </div>
+      <img src={src} alt={name} />
+    </dialog>
   )
 }

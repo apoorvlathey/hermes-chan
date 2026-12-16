@@ -1,6 +1,8 @@
 /** Fenced code in markdown: a header with the language and a copy button, highlighted by
  *  rehype-highlight (highlight.js classes, coloured in styles.css for light and dark). */
-import { type ReactNode, useRef, useState } from 'react'
+import { type ReactNode, useState } from 'react'
+
+import { useScrollEdges } from './useScrollEdges'
 
 const LANG_NAMES: Record<string, string> = {
   js: 'JavaScript',
@@ -61,9 +63,10 @@ async function copyText(text: string) {
 }
 
 export function CodeBlock({ children }: { children?: ReactNode }) {
-  const pre = useRef<HTMLPreElement>(null)
   const [copied, setCopied] = useState(false)
   const lang = languageOf(children)
+  const markdown = lang === 'md' || lang === 'markdown'
+  const { ref: pre, measure, className } = useScrollEdges<HTMLPreElement>(markdown)
   const label = lang ? (LANG_NAMES[lang] ?? lang) : null
 
   const copy = async () => {
@@ -81,7 +84,13 @@ export function CodeBlock({ children }: { children?: ReactNode }) {
           {copied ? '✓ Copied' : 'Copy'}
         </button>
       </div>
-      <pre ref={pre}>{children}</pre>
+      {markdown ? (
+        <div className={`markdown-scroll ${className}`}>
+          <pre ref={pre} onScroll={measure}>{children}</pre>
+        </div>
+      ) : (
+        <pre ref={pre}>{children}</pre>
+      )}
     </div>
   )
 }

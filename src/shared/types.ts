@@ -142,7 +142,28 @@ export interface ReplyNotice {
   body: string
 }
 
+export interface AppPreferences {
+  theme: 'light' | 'dark' | 'system'
+  notifications: boolean
+  previews: boolean
+}
+
+export type MenuCommand = 'new-chat' | 'search' | 'manage-bots'
+export type BotSettingsTab = 'connections' | 'profile' | 'soul' | 'skills' | 'tools'
+export interface SettingsTarget { botId: string; tab: BotSettingsTab }
+
 export interface HermesBridge {
+  openPreferences(target?: SettingsTarget): Promise<void>
+  settingsReady(): Promise<SettingsTarget | null>
+  onSettingsConfig(cb: (config: AppConfig) => void): () => void
+  onSettingsTarget(cb: (target: SettingsTarget) => void): () => void
+  onProfileSaved(cb: (botId: string) => void): () => void
+  preferences(): Promise<AppPreferences>
+  savePreferences(next: AppPreferences): Promise<AppPreferences>
+  onMenuCommand(cb: (command: MenuCommand) => void): () => void
+  openAuthorization(url: string): Promise<void>
+  startMcp(botId: string, name: string): Promise<{ session_id: string; auth_url: string }>
+  endMcp(botId: string, name: string, sessionId: string, cancel: boolean): Promise<void>
   config(): Promise<AppConfig>
   request<T = any>(botId: string, method: string, params?: Record<string, unknown>): Promise<T>
   respond(botId: string, requestId: string, result: Record<string, unknown>): Promise<void>

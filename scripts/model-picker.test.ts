@@ -1,33 +1,9 @@
 /** Regression checks for stalled catalogues and chat transport isolation.
  * Run: pnpm exec tsx --test scripts/model-picker.test.ts */
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { load } from './load-module'
 import test from 'node:test'
-import vm from 'node:vm'
-import ts from 'typescript'
-
-function load(file: string, mocks: Record<string, unknown>) {
-  const timers = new Map<number, () => void>()
-  let next = 0
-  const exports = {}
-  const code = ts.transpileModule(readFileSync(new URL(file, import.meta.url), 'utf8'), {
-    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 }
-  }).outputText
-  vm.runInNewContext(code, {
-    exports,
-    require: (id: string) => {
-      assert.ok(id in mocks, `unexpected dependency: ${id}`)
-      return mocks[id]
-    },
-    crypto, document: { hasFocus: () => true },
-    localStorage: { getItem: () => null, setItem: () => {} },
-    console: { warn: () => {} },
-    window: { setTimeout: (cb: () => void) => { const id = ++next; timers.set(id, cb); return id } },
-    setTimeout: (cb: () => void) => { const id = ++next; timers.set(id, cb); return id },
-    clearTimeout: (id: number) => timers.delete(id)
-  }, { filename: file })
-  return { api: exports as any, expire: () => { for (const [id, cb] of [...timers]) { timers.delete(id); cb() } }, timers }
-}
+import { isSilentReply } from '../src/renderer/src/transcript'
 
 const payload = (name = 'test-model') => ({ model: name, provider: 'test', providers: [
   { slug: 'test', name: 'Test', authenticated: true, models: [name] }
@@ -149,17 +125,28 @@ test('sidebar and catalogue reads cannot queue or cancel chat requests', async (
 
 const tick = () => new Promise(resolve => setImmediate(resolve))
 
-function chatStore(request: (...args: any[]) => Promise<any>, recentSessions: () => Promise<any[]>) {
+function chatStore(request: (...args: any[]) => Promise<any>, recentSessions: () => Promise<any[]>, storage?: Map<string, string>, history = { readHistory: async (..._args: any[]): Promise<any[]> => [] }) {
+  let emit!: (event: any) => void
+  let status!: (state: any) => void
+  const config = { bots: [{ id: 'bot', transport: { profile: 'default' } }], hiddenSources: ['cron'] }
   const store = load('../src/renderer/src/store.ts', {
-    react: {}, './bridge': { hermes: { request, recentSessions } },
+    react: {}, './bridge': { hermes: {
+      request, recentSessions, config: async () => config, statuses: async () => [],
+      onEvent: (cb: typeof emit) => { emit = cb }, onOpenChat() {}, onRequest() {}, onStatus: (cb: typeof status) => { status = cb }
+    } },
     './models': {
-      createParamsFor: () => ({ params: {} }), applyFastAfterCreate: async () => {},
+      noteFence() {}, loadModelOptions() {}, loadSessionModel() {}, createParamsFor: () => ({ params: {} }), applyFastAfterCreate: async () => {},
       fencedMutate: (...args: any[]) => request('bot', 'session.mutate', args)
     },
-    './slash': { parseSlash: () => null }, './transcript': {}
-  })
-  store.api.getState().config = { bots: [{ id: 'bot', transport: { profile: 'default' } }], hiddenSources: ['cron'] }
-  return store
+    './connections': load('../src/renderer/src/connections.ts', { './bridge': { hermes: { request } } }).api,
+    './historyCache': { ...history, saveHistory() {}, pruneHistory() {} },
+    './slash': { parseSlash: () => null, forgetCatalog() {} }, './transcript': { isSilentReply }
+  }, storage)
+  store.api.getState().config = config
+  return {
+    ...store, emit: (event: any) => emit({ botId: 'bot', event }),
+    status: (state: string) => status({ botId: 'bot', state })
+  }
 }
 
 test('late create and lost acknowledgement preserve both chats and the original submission identity', async () => {
@@ -212,4 +199,196 @@ test('refresh bursts coalesce, stale history preserves pins, and a failed live f
   assert.equal(calls, 2)
   assert.equal(api.visibleSessions().length, 1)
   assert.equal(api.visibleSessions()[0].id, 'live')
+})
+
+test('bot and chat dots follow assistant replies across live events and picker refreshes', async () => {
+  let time = 0
+  let reply: string | null = 'old'
+  let running = false
+  const { api, expire, emit } = chatStore(async (_, method) => {
+    if (method === 'profiles.list') return { profiles: [{ name: 'default',
+      canonical_session: { id: 'home', resolved_id: 'tip', last_active: time } }] }
+    return { sessions: ['tip', 'chat'].map(id => ({
+      id, message_count: time, last_active_at: time, last_reply: reply, running
+    })) }
+  }, async () => [])
+  await api.boot()
+  api.getState().view = null
+  const refresh = async () => {
+    time += 10
+    api.scheduleRefresh('bot')
+    expire()
+    await tick()
+  }
+  const check = (bot: boolean, chat: boolean) => {
+    assert.equal(api.botUnread(api.getState().bots.bot), bot)
+    assert.equal(api.isUnread('bot:chat'), chat)
+    assert.equal(api.unreadSessions().length, Number(chat))
+  }
+  await refresh()
+  await refresh()
+  check(false, false)
+  running = true
+  reply = 'tool progress'
+  await refresh()
+  check(false, false)
+  running = false
+  for (reply of [null, 'old', 'NO_REPLY']) {
+    await refresh()
+    check(false, false)
+  }
+  reply = 'new'
+  await refresh()
+  check(true, true)
+  api.markAllRead()
+  check(true, false)
+  api.openBot('bot')
+  api.getState().view = null
+  check(false, false)
+  const complete = (session_id: string, text: string, status = 'complete') =>
+    emit({ type: 'message.complete', session_id, payload: { text, status } })
+  complete('chat', '   ')
+  complete('tip', '[SILENT]')
+  complete('chat', 'failed', 'error')
+  complete('chat', 'partial', 'interrupted')
+  check(false, false)
+  complete('chat', 'new')
+  complete('tip', 'new')
+  check(true, true)
+  api.markAllRead()
+  api.getState().view = { kind: 'session', key: 'bot:chat' }
+  complete('chat', 'focused')
+  api.getState().view = null
+  reply = 'focused'
+  await refresh()
+  check(true, false)
+})
+
+test('sidebar restores pins before fetch, retains them offline and reconciles complete snapshots', async () => {
+  const storage = new Map<string, string>()
+  const rows = [
+    { id: 'one', title: 'One', preview: 'private prompt', message_count: 2, pinned: true },
+    { id: 'two', preview: 'Untitled preview', message_count: 4 }
+  ]
+  const request = async (_: string, method: string) => {
+    if (method === 'profiles.list') return { profiles: [{ name: 'default', display_name: 'Atlas' }] }
+    if (method === 'session.mutate') return {}
+    return { sessions: rows.map(r => ({ ...r, last_reply: 'private reply', running: true })) }
+  }
+  const first = chatStore(request, async () => rows, storage)
+  await first.api.boot()
+  first.api.scheduleRefresh('bot')
+  first.expire()
+  await tick()
+  await first.api.setPinned(first.api.visibleSessions()[0], true)
+  assert.equal(first.api.pinnedSessions()[0].id, 'two')
+  assert.doesNotMatch([...storage.values()].join(''), /private prompt|private reply/)
+
+  const pending = deferred()
+  const next = chatStore(request, () => pending.promise, storage)
+  await next.api.boot()
+  assert.equal(next.api.getState().bots.bot.name, 'Atlas')
+  assert.equal(next.api.pinnedSessions().map((r: any) => r.id).join(','), 'two,one')
+  assert.equal(next.api.pinnedSessions()[0].preview, 'Untitled preview')
+  assert.equal(next.api.pinnedSessions()[0].running, false)
+  next.api.scheduleRefresh('bot')
+  next.expire()
+  await tick()
+  assert.equal(next.api.pinnedSessions().length, 2)
+  pending.resolve(null)
+  await tick()
+  assert.equal(next.api.pinnedSessions().length, 2)
+
+  const online = chatStore(async (_, method) => method === 'profiles.list' ? request(_, method) : { sessions: [] },
+    async () => [{ ...rows[1], pinned: false }], storage)
+  await online.api.boot()
+  assert.equal(online.api.pinnedSessions().length, 2)
+  online.api.scheduleRefresh('bot')
+  online.expire()
+  await tick()
+  assert.equal(online.api.pinnedSessions().length, 0)
+  assert.equal(online.api.visibleSessions().length, 1)
+  const restarted = chatStore(request, async () => [], storage)
+  await restarted.api.boot()
+  assert.equal(restarted.api.visibleSessions()[0].id, 'two')
+  assert.equal(restarted.api.pinnedSessions().length, 0)
+
+  const other = chatStore(request, async () => [], storage)
+  other.api.getState().config.bots[0].transport.profile = 'different'
+  await other.api.boot()
+  assert.equal(other.api.visibleSessions().length, 0)
+  assert.ok(![...storage.keys()].some(key => key.startsWith('hermes-chan.sidebar.')))
+})
+
+test('selecting a cached chat during connection resumes its existing session once ready', async () => {
+  const calls: string[] = []
+  const store = chatStore(async (_, method, params) => {
+    calls.push(method)
+    assert.equal(params.session_id, 'tip')
+    return { session_id: 'tip', messages: [], prompts: [] }
+  }, async () => [])
+  await store.api.boot()
+  store.status('connecting')
+  const row = { key: 'bot:old', botId: 'bot', id: 'old', resumeId: 'tip', title: 'Old' }
+  store.api.openSession(row)
+  await store.api.send('too early')
+  assert.deepEqual(calls, [])
+  store.status('ready')
+  await tick()
+  assert.deepEqual(calls, ['session.resume'])
+  assert.equal(store.api.getState().threads[row.key].liveId, 'tip')
+})
+
+test('cached messages paint before resume, then fresh history replaces them without losing a live reply', async () => {
+  const resume = deferred()
+  const refresh = deferred()
+  const { api, emit } = chatStore(async (_, method) => {
+    if (method === 'session.resume') return resume.promise
+    assert.equal(method, 'session.history')
+    return refresh.promise
+  }, async () => [], undefined, {
+    readHistory: async () => [{ kind: 'assistant', id: 'i1', text: 'cached', ts: 1 }]
+  })
+  await api.boot()
+  const row = { key: 'bot:old', id: 'old', botId: 'bot', resumeId: 'tip', title: 'Old' }
+  const thread = () => api.getState().threads[row.key]
+  api.openSession(row)
+  await tick()
+  assert.equal(thread().loading, true)
+  assert.equal(thread().items[0].text, 'cached')
+  const id = thread().items[0].id
+  resume.resolve({ session_id: 'tip', messages: [
+    { role: 'assistant', text: 'fresh', timestamp: 1 }, { role: 'assistant', text: 'later', timestamp: 2 }
+  ] })
+  await tick()
+  assert.equal(thread().loading, false)
+  assert.equal(thread().items[0].id, id)
+  assert.equal(thread().items[0].text, 'fresh')
+  assert.equal(thread().items.length, 2)
+  api.newChat('bot')
+  api.openSession(row)
+  assert.equal(thread().loading, true)
+  emit({ type: 'message.delta', session_id: 'tip', payload: { text: 'incoming' } })
+  refresh.resolve({ messages: [] })
+  await tick()
+  assert.equal(thread().loading, false)
+  assert.equal(thread().items.at(-1).text, 'incoming')
+})
+
+test('a slow local read never overwrites a live session, and a failed resume keeps the cached chat', async () => {
+  const cache = deferred()
+  const { api } = chatStore(async (_, method, params) => {
+    if (params.session_id === 'two') throw new Error('Offline')
+    return { session_id: 'one', messages: [{ role: 'assistant', text: 'live' }] }
+  }, async () => [], undefined, { readHistory: () => cache.promise })
+  await api.boot()
+  for (const id of ['one', 'two']) api.openSession({ key: 'bot:' + id, id, botId: 'bot', resumeId: id })
+  await tick()
+  cache.resolve([{ kind: 'assistant', id: 'i1', text: 'cached' }])
+  await tick()
+  const threads = api.getState().threads
+  assert.equal(threads['bot:one'].items[0].text, 'live')
+  assert.equal(threads['bot:two'].items[0].text, 'cached')
+  assert.equal(threads['bot:two'].loading, false)
+  assert.equal(threads['bot:two'].error, 'Offline')
 })

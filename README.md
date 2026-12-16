@@ -23,8 +23,8 @@ Hermes you already run, on this Mac or on a server over SSH, and changes nothing
 
 - **Guided setup.** Finds Hermes on your Mac and on your SSH servers, lists the profiles, and turns the ones you tick
   into bots. No config file editing.
-- **One sidebar.** Bot avatars across the top with a blue dot when there's something new and bouncing dots while a
-  bot is working. Below: every chat from every bot, newest first, grouped by Today / Yesterday / This week.
+- **One sidebar.** A blue dot on a bot avatar or chat marks an unread agent reply. Bouncing dots show when a
+  bot is working. Chats from every bot appear newest first, grouped by Today / Yesterday / This week.
 - **Pinned chats.** Pin from any row, drag to reorder, or drag a chat onto the Pinned section to pin it in place.
   Pins are stored in Hermes, so they sync with Hermes Desktop.
 - **Quiet by default.** Cron and routine runs are hidden behind a single "N hidden" toggle.
@@ -32,7 +32,11 @@ Hermes you already run, on this Mac or on a server over SSH, and changes nothing
   21:05", then full dates), and day dividers, all in your local timezone. Routine reports (like a morning brief)
   appear as the bot's own messages.
 - **Streaming with context.** Live replies, collapsible tool activity, a status line while the bot works, Stop, and
-  inline cards for approvals and clarifying questions.
+  inline cards for approvals, clarifying questions, connector authorization and MCP setup.
+  Open **Settings**, select a bot, then choose **Connections** to manage accounts and servers for that profile.
+  Authorization links open only on click. The gateway verifies the result. Return to the
+  window or choose **Check status** to refresh. **Skip** skips one target and **Cancel and
+  continue** releases the remaining wait. Neither revokes an existing account.
 - **Attachments.** Paste a screenshot, drop files anywhere on the chat, or use 📎. Images go to the model; other
   files are staged into the session for the agent to read. Sent images show as thumbnails in history.
 - **Model picker per chat.** Switch model, reasoning effort and fast mode from the chat header. It shows only the
@@ -46,7 +50,8 @@ Hermes you already run, on this Mac or on a server over SSH, and changes nothing
   across every board on each machine your bots run on. Open a task to read its description, latest summary,
   dependencies, comments and run history, and answer it: **Reply & unblock** a blocked task, or message a running
   task's worker. Task updates in a chat show as a compact card that opens the task on the board.
-- **Bot settings.** Right-click a bot (or click its avatar in a chat) to edit its name, description and colour,
+- **Settings (⌘,).** Select Global for appearance and notification preferences. Select any bot in the
+  sidebar or click its avatar in a chat to edit its name, description and colour,
   its `SOUL.md`, and which skills, toolsets and MCP servers it can use. Works for bots on other machines too.
 - **Slash commands.** Type `/` for the bot's commands and skills with descriptions, then their options
   (`/reasoning ` → low, medium, high). Commands run through the gateway and show their output inline.
@@ -215,12 +220,18 @@ Setup saves your bots to `~/.hermes-chan/config.json`. You can also edit it by h
 - **Gateway calls.**
   - The sidebar merges filtered history and pins from `/api/sessions` with live `session.list` rows.
     Sidebar and model requests use separate connections so they cannot queue ahead of a message.
+  - Connection cards use `connection.request`, `connection.update` and the `pending_connection`
+    resume snapshot. `connection.respond`, status and wake stay on the owning bot connection.
+    Test in an isolated Electron window with `pnpm test:connections`. The fixture uses a
+    loopback WebSocket and intercepts browser opens. It needs no Hermes profile or API keys.
   - Chatting: `session.resume` / `create` / `interrupt`, `prompt.submit`, `approval.respond` / `clarify.respond`.
   - Edits: revision-fenced `session.mutate` (model, reasoning, pin), `config.set` for fast mode.
   - Files: `file.attach`, plus the dashboard REST API for image upload and read-back, using `native-http` tickets
     minted on the gateway's control socket.
-- **Local state.** Unread markers and pin order live in the app's local storage; the app never writes to your Hermes
-  config.
+- **Local state.** HermesChan saves sidebar rows, unread markers and pin order locally. IndexedDB keeps
+  the 60 most recently saved chat histories on this Mac, including messages from remote bots. Reopening
+  a chat shows saved messages while Hermes refreshes them. The cache omits attachment bytes, raw tool
+  arguments and results, and local slash command output. Removing a bot clears its cache on reload.
 
 ## Project layout
 
