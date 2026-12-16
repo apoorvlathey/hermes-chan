@@ -169,8 +169,8 @@ export interface HermesBridge {
   saveFile(botId: string, filePath: string): Promise<string>
   /** The bot's workstreams from the Conduit plugin's registry ([] when it has none). */
   workstreams(botId: string): Promise<Workstream[]>
-  /** Every pinned session (raw `/api/sessions` rows), including ones too old for `session.list`. */
-  pinnedSessions(botId: string): Promise<Record<string, any>[]>
+  /** Recent conversations plus all pins, with routine runs excluded before paging. */
+  recentSessions(botId: string): Promise<Record<string, any>[]>
   /** Read-only views of Hermes Kanban on the bot's host, from its dashboard API. */
   kanbanBoards(botId: string): Promise<KanbanBoardInfo[]>
   kanbanBoard(botId: string, board: string): Promise<KanbanBoard>

@@ -35,6 +35,8 @@ export interface SessionRow {
   messageCount: number
   running: boolean
   pinned: boolean
+  draft?: boolean
+  pinError?: string
 }
 
 /** Something waiting in the composer to go out with the next message. */
@@ -129,7 +131,7 @@ export interface Prompt {
 export type View =
   | { kind: 'bot'; botId: string }
   | { kind: 'session'; key: string }
-  | { kind: 'new'; botId: string }
+  | { kind: 'new'; botId: string; key: string }
   /** The Kanban board of this bot's host. */
   | { kind: 'kanban'; botId: string }
 
@@ -272,7 +274,7 @@ export const focusedKey = (s: State = state): string | null => {
     const c = s.bots[v.botId]?.canonical
     return c ? threadKey(v.botId, c.id) : `${v.botId}:botchat`
   }
-  return `${v.botId}:new`
+  return v.key
 }
 
 export const isUnread = (key: string, lastActive: number, s: State = state) => {
@@ -327,6 +329,13 @@ export function visibleSessions(s: State = state): SessionRow[] {
   const hidden = s.config?.hiddenSources ?? []
   const q = s.search.trim().toLowerCase()
   const rows = Object.values(s.sessions).flat()
+  for (const t of Object.values(s.threads)) {
+    if (t.isBotChat || t.liveId || t.rootId || (!t.items.length && focusedKey(s) !== t.key)) continue
+    const first = t.items.find(i => i.kind === 'user')
+    rows.push({ key: t.key, botId: t.botId, id: t.key, resumeId: '', draft: true,
+      title: first?.text || 'New chat', preview: '', lastReply: '', source: 'local',
+      lastActive: first?.ts ?? Date.now() / 1000, messageCount: 1, running: t.running, pinned: false })
+  }
   return rows
     .filter(r => !r.pinned)
     .filter(r => r.messageCount > 0 || r.running)
@@ -344,6 +353,9 @@ export function hiddenRoutineCount(s: State = state): number {
 
 // ─── loading bots + session lists ───────────────────────────────────────────────────────────────
 
+const pendingRows = new Set<string>()
+const pendingPins = new Set<string>()
+const pinVersions = new Map<string, number>()
 const avatarRequested = new Set<string>()
 
 async function refreshBot(botId: string) {
@@ -351,41 +363,8 @@ async function refreshBot(botId: string) {
   if (!cfg) return
   const profile = cfg.transport.profile
   try {
-    // The stored picker lists closed sessions; sessions open in a gateway process are 'live'. Merge both.
-    const [profiles, stored, live, pins] = await Promise.all([
-      hermes.request<{ profiles: any[] }>(botId, 'profiles.list', {}),
-      hermes.request<{ sessions: any[] }>(botId, 'session.list', { scope: 'stored', picker: true, limit: 200 }),
-      hermes.request<{ sessions: any[] }>(botId, 'session.list', { picker: true, limit: 200 }).catch(() => ({ sessions: [] })),
-      // session.list stops at the newest 200, and a busy bot's cron runs push older pins past that.
-      hermes.pinnedSessions(botId).catch(() => null)
-    ])
-    const byId = new Map<string, any>()
-    for (const r of [...stored.sessions, ...live.sessions]) {
-      const prev = byId.get(r.id)
-      byId.set(r.id, prev ? { ...prev, ...Object.fromEntries(Object.entries(r).filter(([, v]) => v !== null && v !== '')) } : r)
-    }
-    for (const r of pins ?? []) {
-      if (byId.has(r.id)) continue
-      byId.set(r.id, {
-        id: r.id,
-        title: r.title,
-        source: r.source,
-        preview: r.preview,
-        last_active_at: r.last_active || r.started_at,
-        started_at: r.started_at,
-        message_count: r.message_count,
-        pinned: true
-      })
-    }
-    // Pins couldn't be fetched this time: keep the ones already on screen rather than dropping them.
-    if (!pins) {
-      for (const r of state.sessions[botId] ?? []) {
-        if (r.pinned && !byId.has(r.id)) {
-          byId.set(r.id, { id: r.id, session_id: r.resumeId, title: r.title, source: r.source, preview: r.preview, last_active_at: r.lastActive, message_count: r.messageCount, pinned: true })
-        }
-      }
-    }
-    const list = { sessions: [...byId.values()] }
+    const pinSnapshot = new Map(pinVersions)
+    const profiles = await hermes.request<{ profiles: any[] }>(botId, 'profiles.list', {})
     const p = profiles.profiles.find(x => x.name === profile) ?? profiles.profiles.find(x => x.is_default)
     const meta = p?.ui_meta?.['hermes-bots'] ?? {}
     const canon = p?.canonical_session
@@ -401,22 +380,59 @@ async function refreshBot(botId: string) {
         ? { id: canon.id, resumeId: canon.resolved_id || canon.id, lastActive: canon.last_active || 0, preview: canon.preview }
         : undefined
     }
-    const rows: SessionRow[] = list.sessions
-      .filter(r => !canon || (r.id !== canon.id && r.session_id !== canon.resolved_id))
+    const titles = Object.fromEntries(
+      profiles.profiles.map(x => [String(x.name), String(x.ui_meta?.['hermes-bots']?.title || x.display_name || x.name)])
+    )
+    set(s => ({
+      bots: { ...s.bots, [botId]: bot },
+      profileTitles: { ...s.profileTitles, [hostKey(botId, s)]: titles }
+    }))
+
+    if (p?.has_avatar && !avatarRequested.has(botId)) {
+      avatarRequested.add(botId)
+      hermes
+        .request<{ data?: string }>(botId, 'profiles.get_asset', { name: p.name, asset: 'avatar' })
+        .then(a => a.data && set(s => ({ bots: { ...s.bots, [botId]: { ...s.bots[botId], avatar: a.data } } })))
+        .catch(() => avatarRequested.delete(botId))
+    }
+
+    // Dashboard history filters cron before LIMIT. The live feed adds running state,
+    // recent routines and sessions that have not reached storage yet.
+    const [history, live] = await Promise.all([
+      hermes.recentSessions(botId).catch(err => {
+        console.warn('History unavailable', botId, err)
+        return null
+      }),
+      hermes.request<{ sessions: any[] }>(botId, 'session.list', { picker: true, limit: 200 }).catch(() => null)
+    ])
+    if (!history && !live) return
+    const byId = new Map((history ?? []).map(r => [r.id, r]))
+    for (const r of live?.sessions ?? []) {
+      const stored = byId.get(r.id)
+      byId.set(r.id, stored ? { ...stored, running: r.running, last_reply: r.last_reply,
+        resolved_id: r.resolved_id || r.session_id, message_count: Math.max(stored.message_count ?? 0, r.message_count ?? 0) } : r)
+    }
+    const rows: SessionRow[] = [...byId.values()]
+      .filter(r => !canon || ![canon.id, canon.resolved_id].filter(Boolean).includes(r.id))
       .map(r => ({
-        key: threadKey(botId, r.id),
-        botId,
-        id: r.id,
+        key: threadKey(botId, r.id), botId, id: r.id,
         resumeId: r.resolved_id || r.session_id || r.id,
-        title: r.title || r.root_title || '',
-        source: r.source || '',
-        preview: r.preview || '',
-        lastReply: r.last_reply || '',
-        lastActive: r.last_active_at || r.started_at || 0,
-        messageCount: r.message_count || 0,
-        running: !!r.running,
-        pinned: !!r.pinned
+        title: r.title || r.root_title || '', source: r.source || '',
+        preview: r.preview || '', lastReply: r.last_reply || '',
+        lastActive: r.last_active_at || r.last_active || r.started_at || 0,
+        messageCount: r.message_count || 0, running: !!r.running, pinned: !!r.pinned
       }))
+    const indexed = new Map(rows.map(r => [r.key, r]))
+    for (const old of state.sessions[botId] ?? []) {
+      const row = indexed.get(old.key)
+      const protectPin = pendingPins.has(old.key) || pinSnapshot.get(old.key) !== pinVersions.get(old.key)
+      if (row && (protectPin || !history)) row.pinned = old.pinned
+      if (row && old.pinError) row.pinError = old.pinError
+      // A partial or pre-create snapshot must not erase a locally submitted conversation.
+      if (pendingRows.has(old.key) && row?.messageCount && history?.some(r => r.id === old.id && r.message_count)) pendingRows.delete(old.key)
+      if (!row && (protectPin || pendingRows.has(old.key) || !live || !history)) rows.push(old)
+      else if (row && pendingRows.has(old.key)) Object.assign(row, old)
+    }
 
     // First sight of a row: treat as already read so a fresh install isn't a wall of dots.
     const seen = { ...state.seen }
@@ -430,32 +446,34 @@ async function refreshBot(botId: string) {
     rows.forEach(r => prime(r.key, r.lastActive))
     if (bot.canonical) prime(threadKey(botId, bot.canonical.id), bot.canonical.lastActive)
 
-    const titles = Object.fromEntries(
-      profiles.profiles.map(x => [String(x.name), String(x.ui_meta?.['hermes-bots']?.title || x.display_name || x.name)])
-    )
     set(s => ({
-      bots: { ...s.bots, [botId]: bot },
       sessions: { ...s.sessions, [botId]: rows },
-      profileTitles: { ...s.profileTitles, [hostKey(botId, s)]: titles },
       ...(seenChanged ? { seen } : {})
     }))
-
-    if (p?.has_avatar && !avatarRequested.has(botId)) {
-      avatarRequested.add(botId)
-      hermes
-        .request<{ data?: string }>(botId, 'profiles.get_asset', { name: p.name, asset: 'avatar' })
-        .then(a => a.data && set(s => ({ bots: { ...s.bots, [botId]: { ...s.bots[botId], avatar: a.data } } })))
-        .catch(() => avatarRequested.delete(botId))
-    }
   } catch (err) {
     console.warn('refresh failed', botId, err)
   }
 }
 
 const refreshTimers = new Map<string, number>()
+const refreshing = new Set<string>()
+const refreshAgain = new Set<string>()
 export function scheduleRefresh(botId: string, delay = 600) {
-  clearTimeout(refreshTimers.get(botId))
-  refreshTimers.set(botId, window.setTimeout(() => void refreshBot(botId), delay))
+  if (refreshing.has(botId)) {
+    refreshAgain.add(botId)
+    return
+  }
+  if (refreshTimers.has(botId)) return
+  refreshTimers.set(botId, window.setTimeout(async () => {
+    refreshTimers.delete(botId)
+    refreshing.add(botId)
+    try {
+      await refreshBot(botId)
+    } finally {
+      refreshing.delete(botId)
+      if (refreshAgain.delete(botId)) scheduleRefresh(botId)
+    }
+  }, delay))
 }
 
 // ─── transcript mapping ─────────────────────────────────────────────────────────────────────────
@@ -616,6 +634,10 @@ export function openBot(botId: string) {
 }
 
 export function openSession(row: SessionRow) {
+  if (row.draft) {
+    set({ view: { kind: 'new', botId: row.botId, key: row.key } })
+    return
+  }
   set({ view: { kind: 'session', key: row.key } })
   markSeen(row.key, Math.max(row.lastActive, Date.now() / 1000))
   if (ensureThread(row.key, { botId: row.botId, rootId: row.id, title: row.title })) {
@@ -669,13 +691,13 @@ export function newChat(botId?: string) {
   const id = botId ?? prefs.lastBot ?? state.config?.bots[0]?.id
   if (!id) return
   savePrefs({ lastBot: id })
-  const key = `${id}:new`
-  set(s => {
-    const threads = { ...s.threads }
-    delete threads[key]
-    return { view: { kind: 'new', botId: id }, threads }
-  })
-  ensureThread(key, { botId: id, loading: false })
+  const key = threadKey(id, crypto.randomUUID())
+  const threads = { ...state.threads }
+  for (const t of Object.values(threads)) {
+    if (!t.isBotChat && !t.rootId && !t.liveId && !t.items.length) delete threads[t.key]
+  }
+  threads[key] = { key, botId: id, title: '', isBotChat: false, loading: false, items: [], running: false, thinking: false }
+  set({ threads, view: { kind: 'new', botId: id, key }, search: '' })
 }
 
 export function setNewChatBot(botId: string) {
@@ -714,8 +736,11 @@ export async function send(text: string, drafts: Draft[] = []) {
   }
   patchThread(key, th => ({ items: [...th.items, sent], running: true, thinking: true, status: undefined, localTurn: true }))
 
+  let sendKey = key
   try {
-    const { liveId } = await ensureLive(key, botId)
+    const live = await ensureLive(key, botId)
+    sendKey = live.key
+    const { liveId } = live
     // Images: stored on the gateway host over REST, then admitted with the turn as `attachments`
     // (canonical gateways own the composer queue). Other files: staged into the session workspace by
     // `file.attach`, which hands back an `@file:` ref the message carries.
@@ -737,18 +762,28 @@ export async function send(text: string, drafts: Draft[] = []) {
     const body = reply ? withReply(reply, typed) : typed
     await submitText(botId, liveId, body, uploaded)
   } catch (err) {
-    const k = focusedKey() ?? key
-    patchThread(k, th => ({
+    const message = (err as Error).message
+    patchThread(sendKey, th => ({
       running: false,
       thinking: false,
-      items: [...th.items, { kind: 'note', id: nid(), tone: 'error', text: `Couldn't send: ${(err as Error).message}` }]
+      localTurn: false,
+      items: [...th.items, { kind: 'note', id: nid(), tone: 'error', text: message.startsWith('Delivery is uncertain') ? message : `Couldn't send: ${message}` }]
     }))
   }
 }
 
 /** The chat's gateway session, created first for a new chat (or a bot that has never had a Bot Chat).
  *  Creating it re-keys the thread, so callers get the key it lives under now. */
-async function ensureLive(key: string, botId: string): Promise<{ liveId: string; key: string }> {
+const creating = new Map<string, Promise<{ liveId: string; key: string }>>()
+function ensureLive(key: string, botId: string) {
+  const pending = creating.get(key)
+  if (pending) return pending
+  const result = createOrReuse(key, botId).finally(() => creating.delete(key))
+  creating.set(key, result)
+  return result
+}
+
+async function createOrReuse(key: string, botId: string) {
   let t = state.threads[key]
   if (t.liveId) return { liveId: t.liveId, key }
   const pick = createParamsFor(t.model)
@@ -760,6 +795,11 @@ async function ensureLive(key: string, botId: string): Promise<{ liveId: string;
   const rootId = (created.stored_session_id || created.info?.stored_session_id || liveId) as string
   const finalKey = threadKey(botId, rootId)
   t = state.threads[key]
+  const first = t.items.find(i => i.kind === 'user')
+  const row: SessionRow = { key: finalKey, botId, id: rootId, resumeId: liveId, title: '',
+    preview: first?.text || 'New chat', source: 'local', lastReply: '', lastActive: Date.now() / 1000,
+    messageCount: 1, running: t.running, pinned: false }
+  if (!t.isBotChat) pendingRows.add(finalKey)
   set(s => {
     const threads = { ...s.threads }
     delete threads[key]
@@ -767,7 +807,8 @@ async function ensureLive(key: string, botId: string): Promise<{ liveId: string;
     return {
       threads,
       live: { ...s.live, [`${botId}:${liveId}`]: finalKey },
-      view: t.isBotChat ? s.view : { kind: 'session', key: finalKey },
+      view: t.isBotChat || focusedKey(s) !== key ? s.view : { kind: 'session', key: finalKey },
+      ...(!t.isBotChat ? { sessions: { ...s.sessions, [botId]: [row, ...(s.sessions[botId] ?? []).filter(r => r.key !== finalKey)] } } : {}),
       seen: { ...s.seen, [finalKey]: Date.now() / 1000 },
       ...(s.replyDraft?.key === key ? { replyDraft: { ...s.replyDraft, key: finalKey } } : {})
     }
@@ -777,12 +818,26 @@ async function ensureLive(key: string, botId: string): Promise<{ liveId: string;
 
 async function submitText(botId: string, liveId: string, body: string, uploaded: { path: string; mime: string }[] = []) {
   // submission_id is the gateway's idempotency key for this turn (required on canonical gateways).
-  await hermes.request(botId, 'prompt.submit', {
+  const params = {
     session_id: liveId,
     text: body,
     submission_id: crypto.randomUUID(),
     ...(uploaded.length ? { attachments: uploaded.map(u => ({ path: u.path, mime: u.mime })) } : {})
-  })
+  }
+  try {
+    await hermes.request(botId, 'prompt.submit', params)
+  } catch (err) {
+    if (!/request timed out.*prompt\.submit/i.test((err as Error).message)) throw err
+    // Hermes deduplicates by principal, session and input ID. Replay the exact same
+    // payload once to recover a lost acknowledgement, never mint a second turn.
+    const receipt = await hermes.request<{ status?: string }>(botId, 'prompt.submit', params).catch(() => {
+      throw new Error('Delivery is uncertain. Check this chat before sending again.')
+    })
+    if (receipt.status === 'terminal') {
+      const key = state.live[`${botId}:${liveId}`]
+      if (key && state.threads[key]?.running) await attach(key, botId, liveId)
+    }
+  }
   scheduleRefresh(botId, 1500)
 }
 
@@ -1191,7 +1246,9 @@ function patchRow(key: string, patch: Partial<SessionRow>) {
 /** Pin or unpin a chat (stored on the session in Hermes, so it syncs). `at` places a new pin. */
 export async function setPinned(row: SessionRow, pinned: boolean, at?: number) {
   if (row.pinned === pinned && at === undefined) return
-  patchRow(row.key, { pinned })
+  if (pendingPins.has(row.key) || row.draft) return
+  const before = state.pinOrder.indexOf(row.key)
+  patchRow(row.key, { pinned, pinError: undefined })
   if (pinned) {
     const order = state.pinOrder.filter(k => k !== row.key)
     order.splice(at ?? 0, 0, row.key)
@@ -1200,11 +1257,19 @@ export async function setPinned(row: SessionRow, pinned: boolean, at?: number) {
     set(s => ({ pinOrder: s.pinOrder.filter(k => k !== row.key) }))
   }
   if (row.pinned === pinned) return
+  pendingPins.add(row.key)
   try {
     await fencedMutate(row.botId, row.resumeId, 'sidebar', { pinned })
   } catch (err) {
-    patchRow(row.key, { pinned: !pinned })
+    const order = state.pinOrder.filter(k => k !== row.key)
+    if (before >= 0) order.splice(before, 0, row.key)
+    set({ pinOrder: order })
+    patchRow(row.key, { pinned: row.pinned, pinError: pinned ? 'Couldn’t pin chat' : 'Couldn’t unpin chat' })
     console.warn('pin failed', err)
+  } finally {
+    pendingPins.delete(row.key)
+    pinVersions.set(row.key, (pinVersions.get(row.key) ?? 0) + 1)
+    scheduleRefresh(row.botId)
   }
 }
 

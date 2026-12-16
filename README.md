@@ -213,7 +213,8 @@ Setup saves your bots to `~/.hermes-chan/config.json`. You can also edit it by h
   unchanged. `pnpm sync-shared` refreshes it from a local `hermes-agent` checkout (`HERMES_AGENT_DIR`, default
   `~/.hermes/hermes-agent`) after a Hermes update.
 - **Gateway calls.**
-  - Roster and lists: `profiles.list`, `session.list` (stored and live, merged).
+  - The sidebar merges filtered history and pins from `/api/sessions` with live `session.list` rows.
+    Sidebar and model requests use separate connections so they cannot queue ahead of a message.
   - Chatting: `session.resume` / `create` / `interrupt`, `prompt.submit`, `approval.respond` / `clarify.respond`.
   - Edits: revision-fenced `session.mutate` (model, reasoning, pin), `config.set` for fast mode.
   - Files: `file.attach`, plus the dashboard REST API for image upload and read-back, using `native-http` tickets
@@ -224,7 +225,7 @@ Setup saves your bots to `~/.hermes-chan/config.json`. You can also edit it by h
 ## Project layout
 
 ```
-src/main/       Electron main: config, SSH/local transport, one gateway client per bot, IPC
+src/main/       Electron main: config, SSH/local transport, separate chat, sidebar and model connections, IPC
 src/preload/    the window.hermes bridge
 src/renderer/   React UI: store.ts (state and event routing), Sidebar, Chat, ModelPicker, demo.ts, styles.css
 scripts/        install-app.sh, sync-shared.sh, probe.ts (dump RPC shapes for a bot), cdp.ts (screenshot a running app)

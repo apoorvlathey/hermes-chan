@@ -176,7 +176,7 @@ interface DragProps {
 
 function SessionItem({ row, drag }: { row: SessionRow; drag: DragProps }) {
   const bot = useStore(s => s.bots[row.botId])
-  const active = useStore(s => s.view?.kind === 'session' && s.view.key === row.key)
+  const active = useStore(s => (s.view?.kind === 'session' || s.view?.kind === 'new') && s.view.key === row.key)
   const unread = useStore(s => isUnread(row.key, row.lastActive, s))
   const running = useStore(s => s.threads[row.key]?.running ?? row.running)
   const title = row.title || row.preview || 'Untitled chat'
@@ -219,16 +219,16 @@ function SessionItem({ row, drag }: { row: SessionRow; drag: DragProps }) {
     <div
       role="button"
       tabIndex={0}
-      draggable
+      draggable={!row.draft}
       className={`session ${active ? 'active' : ''} ${unread ? 'unread' : ''} ${row.pinned ? 'pinned' : ''} ${drag.draggingKey === row.key ? 'dragging' : ''} ${failed ? 'failed' : ''}`}
       onClick={() => openSession(row)}
       onContextMenu={e => {
         e.preventDefault()
-        void menu()
+        if (!row.draft) void menu()
       }}
       onKeyDown={e => {
         if (e.key === 'Enter') openSession(row)
-        else if (e.key === 'F2') setEditing(true)
+        else if (!row.draft && e.key === 'F2') setEditing(true)
       }}
       onDragStart={e => {
         e.dataTransfer.setData(DRAG_TYPE, row.key)
@@ -240,10 +240,12 @@ function SessionItem({ row, drag }: { row: SessionRow; drag: DragProps }) {
     >
       <span className="session-dot" style={{ background: bot?.color }} />
       <span className="session-title">{title}</span>
+      {row.pinError && <span role="alert" className="model-error">{row.pinError}</span>}
       {running ? <span className="session-spinner" /> : <span className="session-time">{ago(row.lastActive)}</span>}
       {unread && <span className="session-unread" />}
       <button
         className="session-pin"
+        disabled={row.draft}
         title={row.pinned ? 'Unpin' : 'Pin'}
         aria-label={row.pinned ? 'Unpin chat' : 'Pin chat'}
         onClick={e => {
