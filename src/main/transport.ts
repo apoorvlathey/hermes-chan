@@ -36,7 +36,7 @@ export interface Endpoint {
   apiOrigin: string
 }
 
-const CONTROL_DIR = path.join(os.homedir(), '.hermes-chan', 'ssh')
+const CONTROL_DIR = path.join(process.env.HERMESCHAN_HOME || path.join(os.homedir(), '.hermes-chan'), 'ssh')
 
 function controlPath(host: string) {
   mkdirSync(CONTROL_DIR, { recursive: true, mode: 0o700 })

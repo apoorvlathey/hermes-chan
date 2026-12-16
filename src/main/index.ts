@@ -182,14 +182,7 @@ const withBot = async <T>(botId: string, read: (conn: BotConnection) => Promise<
     throw new Error(JSON.stringify({ message: friendlyError(err) }))
   }
 }
-/** Every pinned chat, however old. The gateway's `session.list` returns only the newest rows, so a
- *  pin can fall out of it; the dashboard API back-fills pins (the Hermes desktop app's source). */
-ipcMain.handle('hermes:pinned-sessions', (_e, botId: string) =>
-  withBot(botId, async c => {
-    const r = await c.apiGet<{ sessions?: Record<string, unknown>[] }>('/api/sessions', { limit: '1', order: 'recent', archived: 'exclude' })
-    return (r.sessions ?? []).filter(x => x.pinned)
-  })
-)
+ipcMain.handle('hermes:recent-sessions', (_e, botId: string) => withBot(botId, c => c.recentSessions()))
 ipcMain.handle('hermes:kanban-boards', (_e, botId: string) => withBot(botId, c => kanbanBoards(c)))
 ipcMain.handle('hermes:kanban-board', (_e, botId: string, board: string) => withBot(botId, c => kanbanBoard(c, String(board))))
 ipcMain.handle('hermes:kanban-reply', (_e, botId: string, board: string, taskId: string, body: string, unblock: boolean) =>

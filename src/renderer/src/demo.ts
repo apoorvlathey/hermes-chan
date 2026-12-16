@@ -612,7 +612,7 @@ export function demoBridge(real: HermesBridge): HermesBridge {
       return `~/Downloads/${filePath.split('/').pop()}`
     },
     workstreams: async botId => WORKSTREAMS[botId] ?? [],
-    pinnedSessions: async () => [],
+    recentSessions: async id => ROWS.filter(r => r.bot === id).map(sessionRow),
     kanbanBoards: async botId => demoKanbanBoards(botId),
     kanbanBoard: async (botId, board) => {
       await new Promise(r => setTimeout(r, 250))

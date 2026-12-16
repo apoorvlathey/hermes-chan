@@ -33,7 +33,7 @@ export class BotConnection {
   private pending = new Map<string, ServerRequest>()
   private lastError: string | undefined
   private reconnecting: Promise<void> | null = null
-  private modelGateway: GatewayClient | null = null
+  private readers = new Map<'models' | 'sidebar', GatewayClient>()
 
   constructor(readonly bot: BotConfig, private sinks: Sinks) {
     this.status = { botId: bot.id, state: 'connecting' }
@@ -103,7 +103,7 @@ export class BotConnection {
     if (this.reconnecting) return this.reconnecting
     this.reconnecting = (async () => {
       this.setStatus('connecting', 'Reconnecting…')
-      this.stopModelGateway()
+      this.stopReaders()
       const old = this.gw
       this.pending.clear()
       try {
@@ -124,7 +124,10 @@ export class BotConnection {
     try {
       // The gateway serializes controls on each WebSocket. A slow catalogue lookup must never
       // sit ahead of prompt.submit / session.create / interrupts on the chat connection.
-      if (method === 'model.options') return await this.requestModelOptions(params)
+      if (method === 'model.options') return await this.read('models', method, params)
+      if (['session.list', 'profiles.list', 'profiles.get_asset'].includes(method)) {
+        return await this.read('sidebar', method, params)
+      }
       const res = await this.gw.request(method, params)
       if (this.status.state !== 'ready') this.setStatus('ready')
       return res
@@ -135,37 +138,61 @@ export class BotConnection {
     }
   }
 
-  private async requestModelOptions(params: Record<string, unknown>) {
-    if (!this.modelGateway) {
-      this.modelGateway = new GatewayClient({
+  private async read(kind: 'models' | 'sidebar', method: string, params: Record<string, unknown>) {
+    let gw = this.readers.get(kind)
+    if (!gw) {
+      gw = new GatewayClient({
         connect: (start, recover) => connectGateway(this.bot.transport, start, recover),
         source: 'tui',
-        client: { name: 'hermes-chan-models', version: app.getVersion() }
+        client: { name: `hermes-chan-${kind}`, version: app.getVersion() }
       })
-      this.modelGateway.start()
-      this.modelGateway.drain()
+      this.readers.set(kind, gw)
+      gw.start()
+      gw.drain()
     }
-    const gw = this.modelGateway
     let timer: ReturnType<typeof setTimeout> | undefined
     try {
+      // Include attachment/bootstrap in the deadline. Never reset chat for a stalled read.
       return await Promise.race([
-        gw.request('model.options', params, 20_000),
+        gw.request(method, params, 20_000),
         new Promise<never>((_, reject) => {
-          timer = setTimeout(() => reject(new Error('Loading models took too long. Try again.')), 20_000)
+          timer = setTimeout(() => reject(new Error(`Loading ${kind} took too long. Try again.`)), 20_000)
         })
       ])
     } catch (err) {
-      // Dispose only the catalogue socket, including a bootstrap that never completed.
-      if (this.modelGateway === gw) this.stopModelGateway()
+      if (this.readers.get(kind) === gw && /timed out|took too long/i.test((err as Error).message)) {
+        this.readers.delete(kind)
+        gw.kill('read timeout')
+      }
       throw err
     } finally {
       clearTimeout(timer)
     }
   }
 
-  private stopModelGateway() {
-    this.modelGateway?.kill('model catalogue closed')
-    this.modelGateway = null
+  private stopReaders() {
+    for (const gw of this.readers.values()) gw.kill('reader closed')
+    this.readers.clear()
+  }
+
+  /** The dashboard filters before paging and backfills pins outside the page. */
+  async recentSessions() {
+    type Page = { sessions: Record<string, any>[]; total: number; storage?: Record<string, string> }
+    const rows = new Map<string, Record<string, any>>()
+    for (const offset of [0, 100]) {
+      const page = await this.apiGet<Page>('/api/sessions', {
+        limit: '100', offset: String(offset), order: 'recent', archived: 'exclude',
+        exclude_sources: 'cron,kanban,tool,oneshot,subagent,api_server'
+      })
+      if (!Array.isArray(page.sessions) || Object.values(page.storage ?? {}).includes('corrupt')) {
+        throw new Error('Session history is unavailable')
+      }
+      for (const row of page.sessions) {
+        if (!row.hidden && !rows.has(row.id)) rows.set(row.id, row)
+      }
+      if (page.total <= offset + 100 || page.sessions.length < 100) break
+    }
+    return [...rows.values()]
   }
 
   /** Store an image on the gateway host (`/api/chat/image-upload`); returns its gateway-visible path. */
@@ -235,7 +262,7 @@ export class BotConnection {
   }
 
   stop() {
-    this.stopModelGateway()
+    this.stopReaders()
     this.gw.kill('app quit')
   }
 
