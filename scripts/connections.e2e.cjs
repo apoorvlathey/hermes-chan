@@ -188,12 +188,14 @@ async function test() {
       el.clientHeight <= Math.ceil(7 * parseFloat(getComputedStyle(el).lineHeight) + 24)
     assert(await pre.evaluate(capped), 'Open text fence should scroll while streaming')
     assert(shortHeight < await pre.evaluate(el => el.clientHeight))
-    await page.locator('.msg.streaming .more-below pre').waitFor()
+    const atBottom = el => el.scrollHeight > el.clientHeight && el.scrollHeight - el.clientHeight - el.scrollTop <= 1
+    await page.locator('.msg.streaming .more-above:not(.more-below) pre').waitFor()
+    assert(await pre.evaluate(atBottom))
     const copy = page.locator('.msg.streaming .code-copy')
     const copyOffset = el => el.getBoundingClientRect().top - el.closest('.code-block').getBoundingClientRect().top
     const top = await copy.evaluate(copyOffset)
-    await pre.evaluate(el => { el.scrollTop = el.scrollHeight })
-    await page.locator('.msg.streaming .more-above:not(.more-below) pre').waitFor()
+    await pre.evaluate(el => { el.scrollTop = 0 })
+    await page.locator('.msg.streaming .more-below pre').waitFor()
     assert(Math.abs(await copy.evaluate(copyOffset) - top) < 1)
     await streamingBlock.getByRole('button', { name: 'Expand' }).click()
     const fullyVisible = el => el.scrollHeight === el.clientHeight && el.clientHeight > 200
@@ -204,8 +206,30 @@ async function test() {
     await streamingBlock.getByRole('button', { name: 'Collapse' }).click()
     assert(await pre.evaluate(capped))
     const languages = ['', 'plaintext', 'md', 'markdown', 'js', 'python', 'unknown-language']
-    const extra = languages.map(lang => '```' + lang + '\n' + 'print(42)\n'.repeat(20) + '```').join('\n\n')
-    const reply = start + body + '\nMore text\n```\n\n' + extra
+    assert(await pre.evaluate(atBottom))
+    let reply = start + body + '\nMore text'
+    const append = text => {
+      reply += text
+      event('message.delta', { text })
+    }
+    append('\n```')
+    await page.locator('.msg.streaming .more-below:not(.more-above) pre').waitFor()
+    assert.equal(await pre.evaluate(el => el.scrollTop), 0)
+    await pre.evaluate(el => { el.scrollTop = 40 })
+    for (const [i, lang] of languages.entries()) {
+      const fence = lang === 'md' ? '~~~' : '```'
+      append('\n\n' + fence + lang + '\n' + 'print(42)\n'.repeat(20))
+      const current = pre.nth(i + 1)
+      await current.waitFor()
+      assert(await current.evaluate(atBottom), lang + ' should follow the stream')
+      append('last line\n')
+      await current.filter({ hasText: 'last line' }).waitFor()
+      assert(await current.evaluate(atBottom))
+      append(fence + '\n\nAfter block ' + i)
+      await visible('After block ' + i)
+      assert.equal(await current.evaluate(el => el.scrollTop), 0)
+      assert.equal(await pre.first().evaluate(el => el.scrollTop), 40)
+    }
     messages.push({ role: 'assistant', content: reply })
     event('message.complete', { text: reply })
     const blocks = page.locator('.msg.bot:not(.streaming) .code-block pre')

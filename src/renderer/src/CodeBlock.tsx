@@ -1,6 +1,7 @@
 /** Fenced code in markdown: a header with the language and a copy button, highlighted by
  *  rehype-highlight (highlight.js classes, coloured in styles.css for light and dark). */
-import { type ReactNode, useState } from 'react'
+import { createContext, type ReactNode, useContext, useLayoutEffect, useRef, useState } from 'react'
+import type { ExtraProps } from 'react-markdown'
 
 import { useScrollEdges } from './useScrollEdges'
 
@@ -63,12 +64,38 @@ async function copyText(text: string) {
   }
 }
 
-export function CodeBlock({ children }: { children?: ReactNode }) {
+export const StreamingSource = createContext<string | null>(null)
+
+// Markdown also emits a <pre> for an unfinished fence. Only the block at the
+// stream's end can still be growing, even when several blocks share a reply.
+function openFence(source: string, node: ExtraProps['node']) {
+  const pos = node?.position
+  const start = pos?.start.offset
+  if (start == null || pos?.end.offset !== source.length) return false
+  const fence = /^(?:`{3,}|~{3,})/.exec(source.slice(start))?.[0]
+  if (!fence) return false
+  const lastLine = source.slice(source.lastIndexOf('\n') + 1)
+  const closing = /^[ \t>]*(`+|~+)[ \t\r]*$/.exec(lastLine)?.[1]
+  return pos.start.line === pos.end.line || !closing?.startsWith(fence)
+}
+
+export function CodeBlock({ children, node }: ExtraProps & { children?: ReactNode }) {
   const [copied, setCopied] = useState(false)
   const [expanded, setExpanded] = useState(false)
   const lang = languageOf(children)
   const { ref: pre, measure, className, overflowing } = useScrollEdges<HTMLPreElement>()
   const label = lang ? (LANG_NAMES[lang] ?? lang) : null
+
+  const source = useContext(StreamingSource)
+  const following = source && openFence(source, node) ? source : null
+  const wasFollowing = useRef(false)
+  useLayoutEffect(() => {
+    const el = pre.current
+    if (el && (following || wasFollowing.current)) {
+      el.scrollTop = following ? el.scrollHeight : 0
+    }
+    wasFollowing.current = !!following
+  }, [following, expanded, pre])
 
   const toggleExpanded = () => {
     // Keep the shortened block in view when collapsing from a pinned header.

@@ -34,7 +34,7 @@ import {
 } from './store'
 import { BotDayDivider, BotTime, localDay } from './botChat'
 import { ConversationNavigator } from './ConversationNavigator'
-import { CodeBlock } from './CodeBlock'
+import { CodeBlock, StreamingSource } from './CodeBlock'
 import { useScrollEdges } from './useScrollEdges'
 import { hermes } from './bridge'
 import { ChatImage, GatewayImage, MediaAttachments } from './Attachments'
@@ -101,42 +101,44 @@ function SessionChip({ id, profile, botId, children }: { id: string; profile?: s
 // Highlight only fences that name their language (no guessing on plain blocks); unknown names stay plain.
 const REHYPE: NonNullable<Parameters<typeof ReactMarkdown>[0]['rehypePlugins']> = [[rehypeHighlight, { detect: false }]]
 
-export const Markdown = memo(function Markdown({ text, botId }: { text: string; botId: string }) {
+export const Markdown = memo(function Markdown({ text, botId, streaming }: { text: string; botId: string; streaming?: boolean }) {
   const source = useMemo(() => linkMentions(text), [text])
   return (
     <div className="md">
-      <ReactMarkdown
-        remarkPlugins={[remarkGfm]}
-        rehypePlugins={REHYPE}
-        urlTransform={urlTransform}
-        components={{
-          pre: CodeBlock,
-          img: ChatImage,
-          a: ({ href, children }) => {
-            const ref = parseSessionLink(href)
-            if (ref) {
+      <StreamingSource.Provider value={streaming ? source : null}>
+        <ReactMarkdown
+          remarkPlugins={[remarkGfm]}
+          rehypePlugins={REHYPE}
+          urlTransform={urlTransform}
+          components={{
+            pre: CodeBlock,
+            img: ChatImage,
+            a: ({ href, children }) => {
+              const ref = parseSessionLink(href)
+              if (ref) {
+                return (
+                  <SessionChip id={ref.id} profile={ref.profile} botId={botId}>
+                    {children}
+                  </SessionChip>
+                )
+              }
               return (
-                <SessionChip id={ref.id} profile={ref.profile} botId={botId}>
+                <a
+                  href={href}
+                  onClick={e => {
+                    e.preventDefault()
+                    if (href) window.hermes.openExternal(href)
+                  }}
+                >
                   {children}
-                </SessionChip>
+                </a>
               )
             }
-            return (
-              <a
-                href={href}
-                onClick={e => {
-                  e.preventDefault()
-                  if (href) window.hermes.openExternal(href)
-                }}
-              >
-                {children}
-              </a>
-            )
-          }
-        }}
-      >
-        {source}
-      </ReactMarkdown>
+          }}
+        >
+          {source}
+        </ReactMarkdown>
+      </StreamingSource.Provider>
     </div>
   )
 })
@@ -723,7 +725,7 @@ function Message({ item, bot, bubbles = false }: { item: Item; bot: Bot; bubbles
           </div>
         )}
         {bubbles && !item.streaming && <ReplyButton text={text} own />}
-        {text && <Markdown text={text} botId={bot.id} />}
+        {text && <Markdown text={text} botId={bot.id} streaming={item.streaming} />}
         {media.length > 0 && <MediaAttachments botId={bot.id} paths={media} />}
         {bubbles && !item.streaming && <BotTime ts={item.ts} />}
       </div>
