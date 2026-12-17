@@ -157,8 +157,13 @@ async function test() {
     await blocks.nth(languages.length).waitFor()
     await blocks.locator('code.language-python .hljs-number').first().waitFor()
     for (const block of await blocks.all()) assert(await block.evaluate(capped))
+    // Restoring the completed reply animates the whole message by 6px.
+    // Wait for that transform to settle before measuring sticky positions.
+    await visible('default is thinking')
     const first = page.locator('.msg.bot .code-block').first()
+    await first.evaluate(el => Promise.all(el.closest('.msg').getAnimations().map(animation => animation.finished)))
     await first.getByRole('button', { name: 'Expand' }).click()
+    await first.getByRole('button', { name: 'Collapse' }).waitFor()
     const headerPosition = (block, offset) => {
       const scroller = block.closest('.scroller')
       const top = scroller.getBoundingClientRect().top
