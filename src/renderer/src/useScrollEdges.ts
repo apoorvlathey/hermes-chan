@@ -1,6 +1,6 @@
 import { useLayoutEffect, useRef, useState } from 'react'
 
-export function useScrollEdges<T extends HTMLElement>(enabled = true) {
+export function useScrollEdges<T extends HTMLElement>() {
   const ref = useRef<T>(null)
   const [edges, setEdges] = useState({ top: false, bottom: false })
   const measure = () => {
@@ -11,7 +11,6 @@ export function useScrollEdges<T extends HTMLElement>(enabled = true) {
     setEdges(e => (e.top === top && e.bottom === bottom ? e : { top, bottom }))
   }
   useLayoutEffect(() => {
-    if (!enabled) return
     measure()
     const el = ref.current
     if (!el) return
@@ -21,5 +20,5 @@ export function useScrollEdges<T extends HTMLElement>(enabled = true) {
     return () => ro.disconnect()
   })
   const className = `scroll-edges ${edges.top ? 'more-above' : ''} ${edges.bottom ? 'more-below' : ''}`
-  return { ref, measure, className }
+  return { ref, measure, className, overflowing: edges.top || edges.bottom }
 }

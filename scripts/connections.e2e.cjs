@@ -23,6 +23,7 @@ async function test() {
   let app, page, socket, pending
   let resumePrompts = [],
     resumeRequests = []
+  const messages = [{ role: 'user', content: 'hello' }]
   const frames = []
   const send = (frame) => socket.send(JSON.stringify({ jsonrpc: '2.0', ...frame }))
   const event = (type, payload, session_id = 'chat') =>
@@ -70,7 +71,7 @@ async function test() {
       if (method === 'session.resume')
         result = {
           session_id: params.session_id,
-          messages: [{ role: 'user', content: 'hello' }],
+          messages,
           running: true,
           revision: 1,
           execution_generation: 1,
@@ -116,6 +117,76 @@ async function test() {
     const visible = (text) => page.getByText(text, { exact: false }).first().waitFor()
     const calls = (method) => frames.filter((f) => f.method === method)
     await waitFor(() => calls('session.resume').length)
+    // A document may arrive inside a plain text fence, without a Markdown language hint.
+    const start = 'Intro\n\n```text\n# Document\n'
+    const body = 'Paragraph with wrapped text. '.repeat(180)
+    event('message.start', {})
+    event('message.delta', { text: start })
+    const pre = page.locator('.msg.streaming .code-block pre')
+    await pre.waitFor()
+    const shortHeight = await pre.evaluate(el => el.clientHeight)
+    const streamingBlock = page.locator('.msg.streaming .code-block')
+    assert.equal(await streamingBlock.getByRole('button', { name: 'Expand' }).count(), 0)
+    event('message.delta', { text: body })
+    await pre.filter({ hasText: 'Paragraph' }).waitFor()
+    const capped = el => el.scrollHeight > el.clientHeight &&
+      el.clientHeight <= Math.ceil(7 * parseFloat(getComputedStyle(el).lineHeight) + 24)
+    assert(await pre.evaluate(capped), 'Open text fence should scroll while streaming')
+    assert(shortHeight < await pre.evaluate(el => el.clientHeight))
+    await page.locator('.msg.streaming .more-below pre').waitFor()
+    const copy = page.locator('.msg.streaming .code-copy')
+    const copyOffset = el => el.getBoundingClientRect().top - el.closest('.code-block').getBoundingClientRect().top
+    const top = await copy.evaluate(copyOffset)
+    await pre.evaluate(el => { el.scrollTop = el.scrollHeight })
+    await page.locator('.msg.streaming .more-above:not(.more-below) pre').waitFor()
+    assert(Math.abs(await copy.evaluate(copyOffset) - top) < 1)
+    await streamingBlock.getByRole('button', { name: 'Expand' }).click()
+    const fullyVisible = el => el.scrollHeight === el.clientHeight && el.clientHeight > 200
+    assert(await pre.evaluate(fullyVisible))
+    event('message.delta', { text: '\nMore text' })
+    await pre.filter({ hasText: 'More text' }).waitFor()
+    assert(await pre.evaluate(fullyVisible))
+    await streamingBlock.getByRole('button', { name: 'Collapse' }).click()
+    assert(await pre.evaluate(capped))
+    const languages = ['', 'plaintext', 'md', 'markdown', 'js', 'python', 'unknown-language']
+    const extra = languages.map(lang => '```' + lang + '\n' + 'print(42)\n'.repeat(20) + '```').join('\n\n')
+    const reply = start + body + '\nMore text\n```\n\n' + extra
+    messages.push({ role: 'assistant', content: reply })
+    event('message.complete', { text: reply })
+    const blocks = page.locator('.msg.bot:not(.streaming) .code-block pre')
+    await blocks.nth(languages.length).waitFor()
+    await blocks.locator('code.language-python .hljs-number').first().waitFor()
+    for (const block of await blocks.all()) assert(await block.evaluate(capped))
+    // Restoring the completed reply animates the whole message by 6px.
+    // Wait for that transform to settle before measuring sticky positions.
+    await visible('default is thinking')
+    const first = page.locator('.msg.bot .code-block').first()
+    await first.evaluate(el => Promise.all(el.closest('.msg').getAnimations().map(animation => animation.finished)))
+    await first.getByRole('button', { name: 'Expand' }).click()
+    await first.getByRole('button', { name: 'Collapse' }).waitFor()
+    const headerPosition = (block, offset) => {
+      const scroller = block.closest('.scroller')
+      const top = scroller.getBoundingClientRect().top
+      scroller.scrollTop += block.getBoundingClientRect().top - top + offset
+      return block.querySelector('.code-head').getBoundingClientRect().top - top
+    }
+    assert(Math.abs(await first.evaluate(headerPosition, 250)) < 1)
+    await first.locator('.code-copy').click({ trial: true })
+    const height = await first.evaluate(el => el.offsetHeight)
+    assert(await first.evaluate(headerPosition, height + 20) < -30)
+    assert(Math.abs(await first.evaluate(headerPosition, 300)) < 1)
+    await first.getByRole('button', { name: 'Collapse' }).click()
+    assert(await blocks.first().evaluate(capped))
+    assert(await first.evaluate(el => el.getBoundingClientRect().top >= el.closest('.scroller').getBoundingClientRect().top - 1))
+    const python = page.locator('.code-block').filter({ has: page.locator('code.language-python') })
+    await python.getByRole('button', { name: 'Expand' }).click()
+    assert(await python.locator('pre').evaluate(fullyVisible))
+    assert(await blocks.first().evaluate(capped))
+    await python.getByRole('button', { name: 'Collapse' }).click()
+    assert(await python.locator('pre').evaluate(capped))
+    messages.pop()
+    console.log('Streaming document flow passed')
+
     event('connection.update', { ...card('op1'), owner, settled: false })
     request(card('op1'))
     await visible('Reconnect in browser')

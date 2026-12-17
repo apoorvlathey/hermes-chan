@@ -1239,7 +1239,6 @@ kbd {
 .code-head {
   display: flex;
   align-items: center;
-  justify-content: space-between;
   height: 30px;
   padding: 0 6px 0 14px;
   border-bottom: 1px solid var(--line);
@@ -1247,11 +1246,15 @@ kbd {
 }
 
 .code-lang {
+  margin-right: auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
   font: 600 11px var(--round);
   color: var(--text-3);
 }
 
-.code-copy {
+.code-action {
+  flex: none;
   height: 22px;
   padding: 0 9px;
   border-radius: 7px;
@@ -1261,12 +1264,12 @@ kbd {
   transition: background 0.15s, color 0.15s, transform 0.2s var(--spring);
 }
 
-.code-copy:hover {
+.code-action:hover {
   background: var(--raise-2);
   color: var(--text);
 }
 
-.code-copy:active {
+.code-action:active {
   transform: scale(0.94);
 }
 
@@ -1276,11 +1279,31 @@ kbd {
 
 .md .code-block pre {
   margin: 0;
-  overflow-x: auto;
+  max-height: calc(7lh + 24px);
+  overflow: auto;
+  font: 12.5px/1.55 var(--mono);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
   padding: 12px 14px;
   border: 0;
   border-radius: 0;
   background: none;
+}
+
+/* Clip the rounded corners without making the block its own sticky scroll container. */
+.code-block.expanded {
+  overflow: clip;
+}
+
+.code-block.expanded > .code-head {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: linear-gradient(var(--raise), var(--raise)), var(--code-bg);
+}
+
+.md .code-block.expanded pre {
+  max-height: none;
 }
 
 /* Light palette, with dark overrides in the media query below. */
@@ -1617,17 +1640,9 @@ kbd {
   position: relative;
 }
 
-.markdown-scroll {
+.code-scroll {
   --fade-bg: var(--code-bg);
   --fade-height: 38px;
-}
-
-.md .markdown-scroll pre {
-  max-height: calc(7lh + 24px);
-  overflow: auto;
-  font: 12.5px/1.55 var(--mono);
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
 }
 
 .scroll-edges::before,
