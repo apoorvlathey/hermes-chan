@@ -11,6 +11,7 @@ import {
   confirmMcpReload,
   dismissMcpReload,
   findSession,
+  botForProfile,
   focusedKey,
   displayedItems,
   loadOlder,
@@ -34,6 +35,8 @@ import {
 } from './store'
 import { BotDayDivider, BotTime, localDay } from './botChat'
 import { ConversationNavigator } from './ConversationNavigator'
+import { linkMentions, parseSessionLink } from './sessionLinks'
+import { copyText } from './clipboard'
 import { CodeBlock, StreamingSource } from './CodeBlock'
 import { useScrollEdges } from './useScrollEdges'
 import { hermes } from './bridge'
@@ -56,42 +59,15 @@ const GREETINGS = [
   'Let’s make something happen.'
 ]
 
-/** `conduit://session/<id>?profile=x` (session deep links some clients emit), `hermes://session/<id>`, and our own
- *  `hermes-session://<id>` (rewritten `@session:<id>` mentions). */
-const SESSION_LINK = /^(?:conduit|hermes):\/\/session\/([^?#/]+)(?:\?([^#]*))?|^hermes-session:\/\/([^?#/]+)/
-
-function parseSessionLink(href?: string): { id: string; profile?: string } | null {
-  const m = href ? SESSION_LINK.exec(href) : null
-  if (!m) return null
-  const id = decodeURIComponent(m[1] ?? m[3]!)
-  const profile = m[2] ? new URLSearchParams(m[2]).get('profile') ?? undefined : undefined
-  return { id, profile }
-}
-
-/** Turn bare `@session:<id>` mentions into links, outside code. A mention that only repeats a session
- *  link already in the message is dropped (agents often write "[Open W10](conduit://…) @session:…"). */
-function linkMentions(text: string): string {
-  if (!text.includes('@session:')) return text
-  const linked = new Set([...text.matchAll(/(?:conduit|hermes):\/\/session\/([^?#/)\s]+)/g)].map(m => decodeURIComponent(m[1]!)))
-  return text
-    .split(/(```[\s\S]*?```|`[^`\n]*`)/)
-    .map((part, i) =>
-      i % 2 === 1
-        ? part
-        : part.replace(/[ \t]*@session:([A-Za-z0-9_-]+)/g, (whole, id: string) =>
-            linked.has(id) ? '' : `${whole.slice(0, whole.indexOf('@'))}[@session:${id}](hermes-session://${id})`
-          )
-    )
-    .join('')
-}
-
-const urlTransform = (url: string) => (SESSION_LINK.test(url) ? url : defaultUrlTransform(url))
+const urlTransform = (url: string) => (parseSessionLink(url) ? url : defaultUrlTransform(url))
 
 function SessionChip({ id, profile, botId, children }: { id: string; profile?: string; botId: string; children: React.ReactNode }) {
-  const known = useStore(s => (s.sessions ? findSession(id) : undefined))
+  const owner = useStore(s => botForProfile(profile, botId, s))
+  const known = useStore(s => owner ? findSession(id, owner, s) : undefined)
   const label = typeof children === 'string' && children.startsWith('@session:') ? known?.title || 'Open session' : children
   return (
-    <button className="session-link" onClick={() => openSessionRef(id, profile, botId)} title={known?.title || id}>
+    <button className="session-link" disabled={!owner} onClick={() => openSessionRef(id, profile, botId)}
+      title={owner ? known?.title || id : `Profile “${profile}” is unavailable on this host`}>
       <span aria-hidden>💬</span>
       {label}
     </button>
@@ -661,10 +637,18 @@ function ReplyQuoteBlock({ reply, bot }: { reply: ReplyQuote; bot: Bot }) {
   )
 }
 
+// Copy the source so Markdown, links and collapsed code survive without UI labels.
+async function messageMenu(event: React.MouseEvent, text: string) {
+  if (!text.trim()) return
+  event.preventDefault()
+  const action = await hermes.contextMenu([{ id: 'copy-message', label: 'Copy Message' }])
+  if (action === 'copy-message') await copyText(text)
+}
+
 function Message({ item, bot, bubbles = false }: { item: Item; bot: Bot; bubbles?: boolean }) {
   if (item.kind === 'user') {
     return (
-      <div className="msg user" title={bubbles ? undefined : clock(item.ts)}>
+      <div className="msg user" title={bubbles ? undefined : clock(item.ts)} onContextMenu={e => void messageMenu(e, item.text)}>
         {item.images?.length || item.imagePaths?.length ? (
           <div className="sent-images">
             {item.images?.map((src, i) => <ChatImage key={i} src={src} alt={`Image ${i + 1}`} />)}
@@ -713,6 +697,7 @@ function Message({ item, bot, bubbles = false }: { item: Item; bot: Bot; bubbles
       <div
         className={`msg bot ${item.streaming ? 'streaming' : ''} ${item.report ? 'report' : ''}`}
         title={bubbles ? undefined : clock(item.ts)}
+        onContextMenu={e => void messageMenu(e, text)}
         style={{ ['--bot' as string]: bot.color }}
       >
         {item.report && (

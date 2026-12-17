@@ -23,7 +23,7 @@ async function test() {
     assert.equal(req.headers['x-hermes-gateway-ticket'], 'fixture')
     assert.equal(url.searchParams.get('include_compacted'), 'true')
     assert.equal(url.searchParams.get('order'), 'latest')
-    // Operator's older gateway uses numeric offsets, with no has_more or next_cursor.
+    // Older gateways use numeric offsets, with no has_more or next_cursor.
     assert.equal(url.searchParams.has('before_cursor'), false)
     const offset = Number(url.searchParams.get('offset'))
     pages.push(offset)
@@ -117,7 +117,7 @@ async function test() {
       if (method === 'session.resume')
         result = {
           session_id: params.session_id,
-          messages: params.session_id === 'other' ? recent : messages,
+          messages: params.session_id === 'chat' ? messages : recent,
           running: true,
           revision: 1,
           execution_generation: 1,
@@ -267,6 +267,22 @@ async function test() {
     assert(await blocks.first().evaluate(capped))
     await python.getByRole('button', { name: 'Collapse' }).click()
     assert(await python.locator('pre').evaluate(capped))
+    // Pick the actual Electron menu item without touching the system clipboard.
+    await page.evaluate(() => {
+      navigator.clipboard.writeText = async text => { window.copiedMessage = text }
+    })
+    await app.evaluate(({ Menu }) => {
+      global.originalPopup = Menu.prototype.popup
+      Menu.prototype.popup = function (options) {
+        this.items.find(item => item.label === 'Copy Message')?.click()
+        options.callback()
+      }
+    })
+    await python.locator('pre').click({ button: 'right' })
+    await page.waitForFunction(expected => window.copiedMessage === expected, reply)
+    await page.locator('.msg.user .bubble-text').first().click({ button: 'right' })
+    await page.waitForFunction(() => window.copiedMessage === 'hello')
+    await app.evaluate(({ Menu }) => { Menu.prototype.popup = global.originalPopup })
     messages.pop()
     console.log('Streaming document flow passed')
 
@@ -553,11 +569,22 @@ async function test() {
     await visible('Studio is thinking')
     event('message.delta', { text: 'Studio typing' }, 'studio-chat')
     await visible('Studio typing')
-    event('message.complete', { text: 'Studio replied' }, 'studio-chat')
+    const targetId = 'local-' + '01234567'.repeat(8)
+    event('message.complete', { text: 'Studio replied. Open @session:studio/' + targetId + ' and paste:' }, 'studio-chat')
     await visible('Studio replied')
     await visible('My first studio message')
     assert.equal(calls('prompt.submit').length, 1)
     console.log('First Bot Chat flow passed')
+
+    const link = page.locator('.msg.bot .session-link').last()
+    await link.waitFor()
+    assert.equal(await link.getAttribute('title'), targetId)
+    assert(!(await page.locator('.msg.bot').last().innerText()).includes('/local-'))
+    await link.click()
+    await waitFor(() => calls('session.resume').some(f => f.params.session_id === targetId))
+    assert(!calls('session.resume').some(f => f.params.session_id === 'studio'))
+    await visible('Recent 0')
+    console.log('Session link navigation passed')
   } catch (e) {
     console.error(
       frames.map((f) => f.method),

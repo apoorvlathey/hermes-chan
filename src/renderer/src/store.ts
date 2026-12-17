@@ -970,32 +970,27 @@ export function openSession(row: SessionRow) {
   void attach(row.key, row.botId, row.resumeId)
 }
 
-/** Find the bot that owns `profile` (preferring the one the link was clicked in). */
-function botForProfile(profile: string | undefined, fromBotId?: string): string | undefined {
-  const bots = state.config?.bots ?? []
+// Profiles and session IDs can be identical on a Mac and its VPS.
+export function botForProfile(profile: string | undefined, fromBotId: string, s: State = state) {
+  const bots = s.config?.bots ?? []
   const from = bots.find(b => b.id === fromBotId)
-  if (!profile || from?.transport.profile === profile) return from?.id ?? bots[0]?.id
-  return bots.find(b => b.transport.profile === profile)?.id ?? from?.id
+  if (!from || !profile || from.transport.profile === profile) return from?.id
+  const host = hostKey(fromBotId, s)
+  return bots.find(b => b.transport.profile === profile && hostKey(b.id, s) === host)?.id
 }
 
-/** Look up a session row anywhere in the loaded lists. */
-export function findSession(id: string): SessionRow | undefined {
-  for (const rows of Object.values(state.sessions)) {
-    const hit = rows.find(r => r.id === id || r.resumeId === id)
-    if (hit) return hit
-  }
-  return undefined
+export function findSession(id: string, botId: string, s: State = state): SessionRow | undefined {
+  return s.sessions[botId]?.find(r => r.id === id || r.resumeId === id)
 }
 
-/** Open a session referenced from a message (`conduit://session/<id>?profile=…`, `@session:<id>`). Works for
- *  sessions hidden from the list too (worker / routine runs): resume takes any id the gateway knows. */
-export function openSessionRef(id: string, profile?: string, fromBotId?: string, title = '') {
-  const bot = state.bots[fromBotId ?? '']
-  if (bot?.canonical && (bot.canonical.id === id || bot.canonical.resumeId === id)) return openBot(bot.id)
-  const known = findSession(id)
-  if (known) return openSession(known)
+/** Hidden or older sessions may not be in the sidebar. Resume them directly on the owning bot. */
+export function openSessionRef(id: string, profile: string | undefined, fromBotId: string, title = '') {
   const botId = botForProfile(profile, fromBotId)
   if (!botId) return
+  const bot = state.bots[botId]
+  if (bot?.canonical && (bot.canonical.id === id || bot.canonical.resumeId === id)) return openBot(bot.id)
+  const known = findSession(id, botId)
+  if (known) return openSession(known)
   openSession({
     key: threadKey(botId, id),
     botId,
@@ -1608,7 +1603,7 @@ function notifyReply(botId: string, sid: string, payload: Record<string, any>, k
   const bot = state.bots[botId]
   if (!bot) return
   const canonical = !!bot.canonical && (bot.canonical.id === sid || bot.canonical.resumeId === sid)
-  const row = findSession(sid)
+  const row = findSession(sid, botId)
   const hidden = state.config?.hiddenSources ?? []
   if (!key && !canonical && (!row || isRoutine(row, hidden))) return
   const err = payload.error || (payload.status === 'error' ? payload.failure_reason : null)

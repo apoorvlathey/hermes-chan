@@ -596,3 +596,24 @@ test('the first Bot Chat send stays focused through creation, stale refresh, str
   assert.equal(focused().items.at(-1).text, 'answered')
   assert.equal(focused().running, false)
 })
+
+test('session links resolve only on the originating host, including a sibling profile and its live tip', async () => {
+  const calls: string[] = []
+  const { api } = chatStore(async (bot, method, params) => {
+    calls.push([bot, method, params.session_id].join(':'))
+    return { session_id: params.session_id, messages: [] }
+  }, async () => [])
+  const state = api.getState()
+  state.config.bots = [
+    { id: 'mac', transport: { kind: 'local', profile: 'default' } },
+    { id: 'other', transport: { kind: 'local', profile: 'other' } },
+    { id: 'vps', transport: { kind: 'ssh', host: 'server', profile: 'default' } },
+    { id: 'worker', transport: { kind: 'ssh', host: 'server', profile: 'worker' } }
+  ]
+  state.sessions.mac = [{ id: 'same', resumeId: 'wrong', botId: 'mac', key: 'mac:same' }]
+  state.sessions.vps = [{ id: 'same', resumeId: 'tip', botId: 'vps', key: 'vps:same' }]
+  api.openSessionRef('same', 'default', 'worker')
+  api.openSessionRef('same', undefined, 'worker')
+  api.openSessionRef('hidden', 'other', 'worker')
+  assert.deepEqual(calls, ['vps:session.resume:tip', 'worker:session.resume:same'])
+})

@@ -3,6 +3,7 @@
 import { createContext, type ReactNode, useContext, useLayoutEffect, useRef, useState } from 'react'
 import type { ExtraProps } from 'react-markdown'
 
+import { copyText } from './clipboard'
 import { useScrollEdges } from './useScrollEdges'
 
 const LANG_NAMES: Record<string, string> = {
@@ -46,22 +47,6 @@ function languageOf(children: ReactNode): string | null {
   const child = Array.isArray(children) ? children[0] : children
   const cls = (child as { props?: { className?: string } } | null)?.props?.className ?? ''
   return /language-([\w+#-]+)/.exec(cls)?.[1]?.toLowerCase() ?? null
-}
-
-async function copyText(text: string) {
-  try {
-    await navigator.clipboard.writeText(text)
-  } catch {
-    // Fallback for contexts without the async clipboard API.
-    const ta = document.createElement('textarea')
-    ta.value = text
-    ta.style.position = 'fixed'
-    ta.style.opacity = '0'
-    document.body.append(ta)
-    ta.select()
-    document.execCommand('copy')
-    ta.remove()
-  }
 }
 
 export const StreamingSource = createContext<string | null>(null)
