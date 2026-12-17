@@ -192,6 +192,10 @@ export interface HermesBridge {
   workstreams(botId: string): Promise<Workstream[]>
   /** Recent conversations plus all pins, with routine runs excluded before paging. */
   recentSessions(botId: string): Promise<Record<string, any>[]>
+  historyPage(botId: string, sessionId: string, cursor?: string | number): Promise<{
+    messages: Record<string, any>[]
+    cursor: string | number | null
+  }>
   /** Read-only views of Hermes Kanban on the bot's host, from its dashboard API. */
   kanbanBoards(botId: string): Promise<KanbanBoardInfo[]>
   kanbanBoard(botId: string, board: string): Promise<KanbanBoard>

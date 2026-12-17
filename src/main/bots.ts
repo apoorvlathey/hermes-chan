@@ -192,6 +192,51 @@ export class BotConnection {
     this.readers.clear()
   }
 
+  // The display view follows compaction ancestors and deduplicates copied turns.
+  // Use the profile's ticketed HTTP endpoint, independent of the live chat socket.
+  async historyPage(sessionId: string, cursor?: string | number) {
+    const offset = typeof cursor === 'number' ? cursor : 0
+    const page = await this.apiGet<{
+      session_id: string
+      profile?: string
+      messages: Record<string, any>[]
+      pagination: { order: string; limit: number; offset: number; returned: number; has_more?: boolean; next_cursor?: string | null }
+    }>(`/api/sessions/${encodeURIComponent(sessionId)}/messages`, {
+      order: 'latest', limit: '100', include_compacted: 'true', inline_images: 'false',
+      tool_preview_chars: '1024', ...(typeof cursor === 'string' ? { before_cursor: cursor } : { offset: String(offset) })
+    })
+    const meta = page.pagination
+    if (page.session_id !== sessionId || (page.profile && page.profile !== (this.bot.transport.profile || 'default')) ||
+        !Array.isArray(page.messages) || meta?.order !== 'latest') {
+      throw new Error('Invalid history page')
+    }
+    let next: string | number | null = null
+    if (typeof meta.has_more === 'boolean') {
+      if (meta.has_more) {
+        if (!meta.next_cursor || typeof meta.next_cursor !== 'string' || meta.next_cursor === cursor) {
+          throw new Error('Invalid history cursor')
+        }
+        next = meta.next_cursor
+      }
+    } else {
+      // Older Hermes gateways count backwards from the newest row. Count
+      // hidden rows too, and probe once more after a full final page.
+      if (typeof cursor === 'string' || meta.offset !== offset || !Number.isInteger(meta.limit) ||
+          meta.limit < 1 || meta.returned !== page.messages.length) throw new Error('Invalid history offset')
+      if (meta.returned >= meta.limit) next = offset + meta.returned
+    }
+    // Never pass raw model scaffolding, reasoning or private tool output into older chat pages.
+    const messages = page.messages
+      .filter(m => m.display_kind !== 'hidden' && !m.display_metadata?.model_only &&
+        ['user', 'assistant', 'tool'].includes(m.role))
+      .map(m => ({
+        row_id: m.id, compacted: !!m.compacted, role: m.role, timestamp: m.timestamp, display_kind: m.display_kind,
+        display_metadata: m.display_metadata, name: m.tool_name, tool_call_id: m.tool_call_id,
+        content: m.role === 'tool' ? undefined : m.display_content ?? m.content
+      }))
+    return { messages, cursor: next }
+  }
+
   /** The dashboard filters before paging and backfills pins outside the page. */
   async recentSessions() {
     type Page = { sessions: Record<string, any>[]; total: number; storage?: Record<string, string> }

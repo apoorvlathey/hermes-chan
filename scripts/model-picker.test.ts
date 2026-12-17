@@ -125,13 +125,13 @@ test('sidebar and catalogue reads cannot queue or cancel chat requests', async (
 
 const tick = () => new Promise(resolve => setImmediate(resolve))
 
-function chatStore(request: (...args: any[]) => Promise<any>, recentSessions: () => Promise<any[]>, storage?: Map<string, string>, history = { readHistory: async (..._args: any[]): Promise<any[]> => [] }) {
+function chatStore(request: (...args: any[]) => Promise<any>, recentSessions: () => Promise<any[]>, storage?: Map<string, string>, history = { readHistory: async (..._args: any[]): Promise<any[]> => [] }, historyPage?: (...args: any[]) => Promise<any>) {
   let emit!: (event: any) => void
   let status!: (state: any) => void
   const config = { bots: [{ id: 'bot', transport: { profile: 'default' } }], hiddenSources: ['cron'] }
   const store = load('../src/renderer/src/store.ts', {
     react: {}, './bridge': { hermes: {
-      request, recentSessions, config: async () => config, statuses: async () => [],
+      request, historyPage, recentSessions, config: async () => config, statuses: async () => [],
       onEvent: (cb: typeof emit) => { emit = cb }, onOpenChat() {}, onRequest() {}, onStatus: (cb: typeof status) => { status = cb }
     } },
     './models': {
@@ -391,4 +391,111 @@ test('a slow local read never overwrites a live session, and a failed resume kee
   assert.equal(threads['bot:two'].items[0].text, 'cached')
   assert.equal(threads['bot:two'].loading, false)
   assert.equal(threads['bot:two'].error, 'Offline')
+})
+
+test('older history follows opaque cursors across overlap, retained turns and hidden pages without replacing a stream', async () => {
+  const message = (row_id: number, text: string, compacted = false) => ({ row_id, role: 'assistant', text, compacted })
+  const first = message(90, 'retained first')
+  const last = message(5, 'recent')
+  const pages = new Map<any, any>([
+    [undefined, { messages: [last, message(6, 'incoming')], cursor: 'gap' }],
+    ['gap', { messages: [first, message(1, 'repeated', true), message(2, 'repeated', true)], cursor: 'more' }],
+    ['more', { messages: [], cursor: 'earliest' }],
+    ['earliest', { messages: [message(3, 'original', true)], cursor: null }]
+  ])
+  const gate = deferred()
+  const calls: unknown[] = []
+  const { api, emit } = chatStore(async () => ({ session_id: 'tip', messages: [first, last] }),
+    async () => [], undefined, undefined, async (bot, sid, cursor) => {
+      assert.equal(bot, 'bot')
+      assert.equal(sid, 'tip')
+      calls.push(cursor)
+      await gate.promise
+      return pages.get(cursor)
+    })
+  await api.boot()
+  const key = 'bot:root'
+  api.openSession({ key, botId: 'bot', id: 'root', resumeId: 'tip' })
+  await tick()
+  const load = api.loadOlder(key)
+  await api.loadOlder(key)
+  emit({ type: 'message.delta', session_id: 'tip', payload: { text: 'incoming' } })
+  gate.resolve(null)
+  await load
+  await api.loadOlder(key)
+  await api.loadOlder(key)
+  assert.deepEqual(calls, [undefined, 'gap', 'more', 'earliest'])
+  const t = api.getState().threads[key]
+  assert.deepEqual(Array.from(api.displayedItems(t), (m: any) => m.text),
+    ['original', 'retained first', 'repeated', 'repeated', 'recent', 'incoming'])
+  assert.equal(t.items.at(-1).streaming, true)
+})
+
+test('an interrupted page is discarded on session change and can be retried after an offline error', async () => {
+  const gate = deferred()
+  let tries = 0
+  const { api } = chatStore(async (_, method, params) => ({
+    session_id: params.session_id, messages: [{ row_id: 2, role: 'assistant', text: params.session_id }]
+  }), async () => [], undefined, undefined, async () => {
+    if (++tries === 1) return gate.promise
+    if (tries === 2) throw Error('Offline')
+    return { messages: [{ row_id: 1, role: 'assistant', text: 'original' }, { row_id: 2 }], cursor: null }
+  })
+  await api.boot()
+  const open = (id: string) => api.openSession({ key: 'bot:' + id, botId: 'bot', id, resumeId: id })
+  const thread = (id: string) => api.getState().threads['bot:' + id]
+  open('one')
+  await tick()
+  const request = api.loadOlder('bot:one')
+  open('two')
+  gate.resolve({ messages: [{ row_id: 1, role: 'assistant', text: 'stale' }, { row_id: 2 }], cursor: null })
+  await request
+  for (const id of ['one', 'two']) assert.equal(api.displayedItems(thread(id)).length, 1)
+  open('one')
+  await tick()
+  await api.loadOlder('bot:one')
+  assert.equal(thread('one').older.status, 'failed')
+  await api.loadOlder('bot:one')
+  assert.equal(api.displayedItems(thread('one'))[0].text, 'original')
+  assert.equal(thread('one').older.cursor, null)
+})
+
+test('a fully compacted snapshot with only a hidden handoff still exposes the first page', async () => {
+  const { api } = chatStore(async () => ({
+    session_id: 'tip', stored_messages: [{ archived_truncated: true }], messages: []
+  }), async () => [], undefined, undefined, async () => ({
+    messages: [{ row_id: 1, role: 'assistant', text: 'before compaction' }], cursor: null
+  }))
+  await api.boot()
+  api.openSession({ key: 'bot:root', botId: 'bot', id: 'root', resumeId: 'tip' })
+  await tick()
+  await api.loadOlder('bot:root')
+  assert.equal(api.displayedItems(api.getState().threads['bot:root'])[0].text, 'before compaction')
+})
+
+test('history accepts opaque cursors and legacy full pages, but rejects mismatched owners and offsets', async () => {
+  const { api } = load('../src/main/bots.ts', {
+    electron: {}, '../../vendor/hermes-shared/node/gateway-client': {}, './transport': {}
+  })
+  const bot = Object.create(api.BotConnection.prototype)
+  bot.bot = { transport: { profile: 'studio' } }
+  const page: any = { session_id: 'tip', profile: 'studio', messages: [{ id: 1, role: 'user', content: 'question' }],
+    pagination: { order: 'latest', has_more: true, next_cursor: 'opaque+/=' } }
+  let query: any
+  bot.apiGet = async (_path: string, params: any) => { query = params; return page }
+  const first = await bot.historyPage('tip')
+  assert.equal(first.cursor, 'opaque+/=')
+  page.pagination.has_more = false
+  assert.equal((await bot.historyPage('tip', first.cursor)).cursor, null)
+  assert.equal(query.before_cursor, first.cursor)
+  assert.equal(query.offset, undefined)
+  page.pagination = { order: 'latest', offset: 0, limit: 1, returned: 1 }
+  assert.equal((await bot.historyPage('tip')).cursor, 1)
+  await assert.rejects(bot.historyPage('tip', 1), /offset/)
+  page.pagination.offset = 1
+  page.pagination.returned = 0
+  page.messages = []
+  assert.equal((await bot.historyPage('tip', 1)).cursor, null)
+  page.profile = 'default'
+  await assert.rejects(bot.historyPage('tip', 1), /Invalid history page/)
 })

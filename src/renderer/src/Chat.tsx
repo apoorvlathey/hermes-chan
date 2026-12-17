@@ -10,6 +10,8 @@ import {
   cancelReply,
   findSession,
   focusedKey,
+  displayedItems,
+  loadOlder,
   onPrefill,
   openSessionRef,
   reconnectBot,
@@ -1218,7 +1220,29 @@ export function Chat() {
   const [dragging, setDragging] = useState(false)
   const dragDepth = useRef(0)
 
-  const blocks = useMemo(() => toBlocks(thread?.items ?? []), [thread?.items])
+  const older = thread?.older
+  const blocks = useMemo(() => toBlocks(displayedItems(thread)), [thread?.items, older?.before])
+  const edge = useRef<HTMLButtonElement>(null)
+  const reading = useRef<{ key: string; bottom: number } | null>(null)
+  const fetchOlder = () => {
+    if (!key) return
+    void loadOlder(key, () => {
+      const el = scroller.current
+      if (el && !stick.current) reading.current = { key, bottom: el.scrollHeight - el.scrollTop }
+    })
+  }
+
+  // Re-arm after each page so short pages fill a tall viewport, but never
+  // repeat failed requests until the reader explicitly retries.
+  useEffect(() => {
+    const root = scroller.current
+    if (!root || !edge.current || older?.status !== 'ready' || thread?.loading) return
+    const observer = new IntersectionObserver(entries => {
+      if (entries.some(e => e.isIntersecting)) fetchOlder()
+    }, { root, rootMargin: '220px 0px 0px' })
+    observer.observe(edge.current)
+    return () => observer.disconnect()
+  }, [key, older, thread?.loading])
   const turns = useMemo(() => blocks.flatMap(b => {
     if (b.kind !== 'item' || b.item.kind !== 'user') return []
     const { id, text, files } = b.item
@@ -1234,7 +1258,10 @@ export function Chat() {
 
   useLayoutEffect(() => {
     const el = scroller.current
+    const anchor = reading.current
+    reading.current = null
     if (el && stick.current) el.scrollTop = el.scrollHeight
+    else if (el && anchor && anchor.key === key) el.scrollTop = el.scrollHeight - anchor.bottom
   }, [blocks, thread?.thinking, thread?.loading, prompts.length, op?.op_id, key])
 
   // Image thumbnails can resize cached messages after the first paint.
@@ -1315,6 +1342,13 @@ export function Chat() {
           }}
         >
           <div className={`thread ${bubbles ? 'bot-bubbles' : ''}`}>
+            {older && older.cursor !== null && (
+              <button ref={edge} className="older-history" onClick={fetchOlder}
+                disabled={older.status === 'loading' || thread?.loading}>
+                {older.status === 'loading' ? <><Spinner /> Loading older messages…</>
+                  : older.status === 'failed' ? 'Couldn’t load older messages · Retry' : 'Load older messages'}
+              </button>
+            )}
             {thread?.error && <div className="note error">{thread.error}</div>}
 
             {isNew && (
