@@ -248,7 +248,7 @@ async function test() {
       await button('Reload once').click()
       await visible(count === 0 ? 'Reopen it' : count === 1 ? 'Unavailable servers' : 'No server changes')
       assert.equal(calls('reload.mcp').length, count + 1)
-      assert.deepEqual(calls('reload.mcp').at(-1).params, { session_id: 'chat', profile: 'default', confirm: true })
+      assert.deepEqual(calls('reload.mcp').at(-1).params, { session_id: 'chat', confirm: true })
       await reloadCard.getByText('Dismiss').click()
     }
     await typeReload('/reload mcp now')

@@ -131,10 +131,11 @@ export class BotConnection {
       if (['session.list', 'profiles.list', 'profiles.get_asset'].includes(method)) {
         return await this.read('sidebar', method, params)
       }
-      // Account and MCP operations affect the entire profile, including
-      // reloads requested from a specific chat. Pin them to this bot.
+      // Sessionless account and MCP settings calls need the profile.
+      // reload.mcp uses the owning chat socket and session_id, like Desktop.
+      // The wire contract rejects an extra profile field on that request.
       const account = (params.owner as {type?: string})?.type === 'account'
-      if (account || method === 'reload.mcp' || method === 'mcp.catalog' || method.startsWith('mcp.servers.') ||
+      if (account || method === 'mcp.catalog' || method.startsWith('mcp.servers.') ||
           (method.startsWith('connectors.') && !params.owner)) {
         params = { ...params, profile: this.bot.transport.profile }
       }
