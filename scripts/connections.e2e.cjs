@@ -169,8 +169,21 @@ async function test() {
     const shortHeight = await pre.evaluate(el => el.clientHeight)
     const streamingBlock = page.locator('.msg.streaming .code-block')
     assert.equal(await streamingBlock.getByRole('button', { name: 'Expand' }).count(), 0)
+    // A press scales the busy tile while stream updates rerender the sidebar.
+    // It must never start a horizontal reorder animation.
+    const busyTile = page.locator('.bot-tile.busy').first()
+    await busyTile.hover()
+    await page.mouse.down()
+    await page.waitForFunction(() => {
+      const tile = document.querySelector('.bot-tile.busy:active')
+      return tile && tile.getBoundingClientRect().width < tile.offsetWidth * 0.97
+    })
     event('message.delta', { text: body })
     await pre.filter({ hasText: 'Paragraph' }).waitFor()
+    const sliding = await busyTile.evaluate(el => el.getAnimations().some(animation =>
+      animation.effect.getKeyframes().some(frame => frame.transform?.includes('translateX'))))
+    await page.mouse.up()
+    assert.equal(sliding, false, 'Pressing a streaming bot should not move its tile')
     const capped = el => el.scrollHeight > el.clientHeight &&
       el.clientHeight <= Math.ceil(7 * parseFloat(getComputedStyle(el).lineHeight) + 24)
     assert(await pre.evaluate(capped), 'Open text fence should scroll while streaming')

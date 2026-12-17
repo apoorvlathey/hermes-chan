@@ -53,19 +53,26 @@ function BotsRow() {
   const tiles = useRef(new Map<string, HTMLElement>())
   const lastX = useRef(new Map<string, number>())
 
-  // Slide tiles from their old spot to the new one when the order changes (FLIP).
+  // Only drag reorders should slide tiles. offsetLeft ignores press scaling,
+  // horizontal scrolling and any animation still playing from the previous move.
   useLayoutEffect(() => {
+    if (!dragId) {
+      lastX.current.clear()
+      return
+    }
+    const slides: Animation[] = []
     for (const [id, el] of tiles.current) {
-      const x = el.getBoundingClientRect().left
+      const x = el.offsetLeft
       const before = lastX.current.get(id)
       lastX.current.set(id, x)
       if (before === undefined || before === x || id === dragId) continue
-      el.animate([{ transform: `translateX(${before - x}px)` }, { transform: 'none' }], {
+      slides.push(el.animate([{ transform: `translateX(${before - x}px)` }, { transform: 'none' }], {
         duration: 180,
         easing: 'cubic-bezier(0.2, 0.8, 0.2, 1)'
-      })
+      }))
     }
-  })
+    return () => slides.forEach(slide => slide.cancel())
+  }, [dragId, order])
 
   const moveOver = (overId: string, clientX: number) => {
     if (!dragId || overId === dragId) return
