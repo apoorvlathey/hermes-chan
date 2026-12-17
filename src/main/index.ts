@@ -209,6 +209,8 @@ const withBot = async <T>(botId: string, read: (conn: BotConnection) => Promise<
     throw new Error(JSON.stringify({ message: friendlyError(err) }))
   }
 }
+ipcMain.handle('hermes:history-page', (_e, botId: string, sessionId: string, cursor?: string | number) =>
+  withBot(botId, c => c.historyPage(sessionId, cursor)))
 ipcMain.handle('hermes:recent-sessions', (_e, botId: string) => withBot(botId, c => c.recentSessions()))
 ipcMain.handle('hermes:kanban-boards', (_e, botId: string) => withBot(botId, c => kanbanBoards(c)))
 ipcMain.handle('hermes:kanban-board', (_e, botId: string, board: string) => withBot(botId, c => kanbanBoard(c, String(board))))

@@ -937,6 +937,23 @@ kbd {
   user-select: text;
 }
 
+.older-history {
+  align-self: center;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 26px;
+  padding: 0 10px;
+  border-radius: 12px;
+  color: var(--text-3);
+  font-size: 12px;
+}
+
+.older-history:hover:not(:disabled) {
+  background: var(--raise);
+  color: var(--text);
+}
+
 .thread {
   display: flex;
   flex-direction: column;

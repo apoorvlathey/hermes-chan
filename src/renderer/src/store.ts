@@ -104,6 +104,7 @@ export interface Thread {
   /** History is pending, even when a cached transcript is already visible. */
   loading: boolean
   items: Item[]
+  older?: OlderHistory
   running: boolean
   thinking: boolean
   status?: string
@@ -612,53 +613,58 @@ function userItem(shown: { text: string; images: string[] }, ts?: number): Item 
   return { kind: 'user', id: nid(), text, ts, ...(shown.images.length ? { imagePaths: shown.images } : {}), ...(reply ? { reply } : {}) }
 }
 
-function mapMessages(messages: any[]): Item[] {
+function mapMessages(messages: any[], positions?: Map<string, number>): Item[] {
   const out: Item[] = []
   for (const m of messages) {
     const ts = m.timestamp ?? undefined
+    const append = (item: Item) => {
+      const id = positions && historyIdentity(m)
+      if (id) positions.set(id, out.length)
+      out.push(item)
+    }
     if (m.role === 'user') {
       const raw = typeof m.display_content === 'string' ? m.display_content : textOf(m)
       if (m.display_kind === 'hidden' || !raw) continue
       const done = backgroundDone(m, raw)
       if (done) {
-        out.push({ kind: 'background', id: nid(), ts, ...done })
+        append({ kind: 'background', id: nid(), ts, ...done })
         continue
       }
       const updates = kanbanUpdates(m, raw)
       if (updates) {
-        out.push({ kind: 'kanban', id: nid(), ts, updates })
+        append({ kind: 'kanban', id: nid(), ts, updates })
         continue
       }
       const report = cronReport(m, raw)
       const output = report ? null : cronOutput(m, raw)
       const passed = report || output ? null : handoff(raw)
       if (output) {
-        out.push({ kind: 'cron', id: nid(), ts, job: humanJobName(output.jobName), text: output.text, failed: output.failed })
+        append({ kind: 'cron', id: nid(), ts, job: humanJobName(output.jobName), text: output.text, failed: output.failed })
       } else if (report) {
-        out.push({ kind: 'assistant', id: nid(), text: report.text, ts, report: humanJobName(report.jobName) })
+        append({ kind: 'assistant', id: nid(), text: report.text, ts, report: humanJobName(report.jobName) })
       } else if (passed) {
-        out.push({ kind: 'handoff', id: nid(), ts, ...passed })
+        append({ kind: 'handoff', id: nid(), ts, ...passed })
       } else if (m.display_kind === 'steer') {
         // A message you sent while the bot was working, delivered into its running turn.
         const shown = userDisplay(unwrapSteer(raw))
-        if (shown?.text || shown?.images.length) out.push(userItem(shown, ts))
+        if (shown?.text || shown?.images.length) append(userItem(shown, ts))
       } else if (m.display_kind && m.display_kind !== 'user') {
         const text = raw.replace(/^\[INTERNAL NOTIFICATION[^\]]*\]\s*$/gm, '').trim()
-        if (text) out.push({ kind: 'note', id: nid(), text, ts })
+        if (text) append({ kind: 'note', id: nid(), text, ts })
       } else {
         const shown = userDisplay(typedAsk(m) ?? raw)
         if (shown && (shown.text || shown.images.length)) {
-          out.push(userItem(shown, ts))
+          append(userItem(shown, ts))
         }
       }
     } else if (m.role === 'assistant') {
       const text = textOf(m)
-      if (text.trim() && !isSilentReply(text)) out.push({ kind: 'assistant', id: nid(), text, ts })
+      if (text.trim() && !isSilentReply(text)) append({ kind: 'assistant', id: nid(), text, ts })
     } else if (m.role === 'tool') {
-      out.push({ kind: 'tool', id: nid(), tool: toolFromLabels(m), ts })
+      append({ kind: 'tool', id: nid(), tool: toolFromLabels(m), ts })
     } else if (m.display_kind) {
       const text = textOf(m)
-      if (text) out.push({ kind: 'note', id: nid(), text, ts })
+      if (text) append({ kind: 'note', id: nid(), text, ts })
     }
   }
   return out
@@ -700,6 +706,121 @@ function reconcile(previous: Item[], fresh: Item[]) {
   })
 }
 
+// A resume has no paging cursor. Walk backwards from the latest page until
+// it overlaps a displayed row, then use the gateway's opaque cursor. Some
+// early turns survive compaction, so archived rows can also fill gaps
+// *between* resumed messages. Row ids are identities, not sort positions.
+interface OlderHistory {
+  positions: Map<string, number>
+  before: Map<number, Item[]>
+  boundary?: number
+  fetched?: Set<number>
+  cursor?: string | number | null
+  status: 'ready' | 'loading' | 'failed'
+}
+
+function historyIdentity(row: any): string | undefined {
+  // The gateway omits row_id on projected tool results.
+  if (row.role === 'tool' && row.tool_call_id) return `tool:${row.tool_call_id}`
+  if (row.row_id != null) return `row:${row.row_id}`
+}
+
+function historyWindow(thread: Thread, sessionId: string, messages: any[], stored?: any[]) {
+  const positions = new Map<string, number>()
+  const fresh = mapMessages(messages, positions)
+  const items = reconcile(thread.items, fresh)
+  // An archive-bearing snapshot without the gateway's truncation flag already
+  // includes the full lineage. An active-only snapshot may still have ancestors.
+  const truncated = stored?.[0]?.archived_truncated || messages[0]?.archived_truncated
+  if (!truncated && stored?.some(row => row.archived)) return { items, older: undefined }
+  if (!positions.size && !(truncated && !items.length)) return { items, older: undefined }
+  const old = thread.older
+  // Reuse pages after an append, but never after a rewind or a replaced snapshot.
+  const same = old && old.positions.size > 0 && thread.liveId === sessionId &&
+    [...old.positions].every(([id, index]) => positions.get(id) === index)
+  const older: OlderHistory = {
+    ...(same ? old : { before: new Map<number, Item[]>(), boundary: positions.size ? undefined : 0 }),
+    positions, status: 'ready'
+  }
+  return { items, older }
+}
+
+// Keep paged history out of the live turn reducer and the startup cache.
+export function displayedItems(thread?: Thread): Item[] {
+  if (!thread) return []
+  const before = thread.older?.before
+  if (!before?.size) return thread.items
+  const items: Item[] = [...(before.get(0) ?? [])]
+  thread.items.forEach((item, index) => {
+    const earlier = index > 0 && before.get(index)
+    if (earlier) items.push(...earlier)
+    items.push(item)
+  })
+  return items
+}
+
+export async function loadOlder(key: string, beforeInsert?: () => void) {
+  const t = state.threads[key]
+  const old = t?.older
+  if (!t?.liveId || t.loading || !old || old.cursor === null || old.status === 'loading' || focusedKey() !== key) return
+  const pending: OlderHistory = { ...old, status: 'loading' }
+  const scope = historyScope(t.botId)
+  patchThread(key, () => ({ older: pending }))
+  const current = () => state.threads[key]?.older === pending && historyScope(t.botId) === scope
+  let cursor: string | number | null | undefined = old.cursor
+  let boundary = old.boundary
+  const seen = new Set<string | number>()
+  const fetched = new Set(old.fetched)
+  try {
+    do {
+      const page = await hermes.historyPage(t.botId, t.liveId, cursor)
+      if (!current()) return
+      if (focusedKey() !== key) {
+        patchThread(key, () => ({ older: old }))
+        return
+      }
+      cursor = page.cursor
+      if (cursor && seen.has(cursor)) throw Error('Repeated history cursor')
+      if (cursor) seen.add(cursor)
+
+      // Each latest-order page is itself chronological. Ignore new live
+      // rows after the overlap and keep each archived run with its neighbour.
+      const runs = new Map<number, any[]>()
+      for (let i = page.messages.length - 1; i >= 0; i--) {
+        const row = page.messages[i]!
+        // New rows can shift a numeric offset between requests. Never
+        // reinsert the overlapping rows or move the boundary back over them.
+        if (row.row_id != null) {
+          if (fetched.has(row.row_id)) continue
+          fetched.add(row.row_id)
+        }
+        const at = old.positions.get(historyIdentity(row) ?? '')
+        if (at !== undefined) {
+          boundary = at
+        } else if (boundary !== undefined && (boundary === 0 || row.compacted)) {
+          if (!runs.has(boundary)) runs.set(boundary, [])
+          runs.get(boundary)!.push(row)
+        }
+      }
+      const before = new Map(old.before)
+      let added = false
+      for (const [index, rows] of runs) {
+        const items = mapMessages(rows.reverse())
+        if (!items.length) continue
+        before.set(index, [...items, ...(before.get(index) ?? [])])
+        added = true
+      }
+      if (!added && cursor) continue
+      if (boundary === undefined) throw Error('History changed')
+      beforeInsert?.()
+      patchThread(key, () => ({ older: { ...old, before, cursor, boundary, fetched, status: 'ready' } }))
+      return
+    } while (cursor)
+  } catch {
+    if (current()) patchThread(key, () => ({ older: { ...old, status: 'failed' } }))
+  }
+}
+
 /** Already subscribed chats only need a read. Never replace a turn that
  * started while that read was in flight, or erase local command output. */
 async function refreshHistory(t: Thread) {
@@ -710,8 +831,8 @@ async function refreshHistory(t: Thread) {
     const res = await hermes.request<{ messages: any[] }>(t.botId, 'session.history', { session_id: t.liveId })
     const current = state.threads[t.key]
     if (current?.items !== t.items || current.running || attaching.has(t.key) || !Array.isArray(res.messages)) return
-    const items = reconcile(t.items, mapMessages(res.messages))
-    patchThread(t.key, () => ({ items }))
+    const { items, older } = historyWindow(current, t.liveId, res.messages)
+    patchThread(t.key, () => ({ items, older }))
     cacheThread(t, items)
   } catch {
     // Keep the subscribed transcript when offline.
@@ -735,7 +856,7 @@ async function attach(key: string, botId: string, resumeId: string) {
     restoreConnection(botId, res.session_id, res.pending_connection, pending)
     restorePrompts(botId, res, prompts)
     if (before.liveId && (before.items !== current.items || before.running !== current.running)) return
-    const items = reconcile(current.items, mapMessages(res.messages ?? []))
+    const { items, older } = historyWindow(current, res.session_id, res.messages ?? [], res.stored_messages)
     if (Array.isArray(res.messages)) cacheThread(current, items.slice())
     const inflight = res.inflight
     if (inflight?.assistant) items.push({ kind: 'assistant', id: nid(), text: inflight.assistant, streaming: !!inflight.streaming })
@@ -747,6 +868,7 @@ async function attach(key: string, botId: string, resumeId: string) {
         [key]: {
           ...s.threads[key],
           liveId: res.session_id,
+          older,
           error: undefined,
           title: res.info?.title || s.threads[key]?.title || '',
           loading: false,

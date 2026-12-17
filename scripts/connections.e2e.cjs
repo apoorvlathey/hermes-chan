@@ -9,11 +9,41 @@ const { WebSocketServer } = require('ws')
 
 async function test() {
   const home = fs.mkdtempSync('/tmp/hermeschan-test-')
+  // The dashboard and its owner-only ticket socket are isolated from the real gateway.
+  const control = require('node:net').createServer(s => s.once('data', () => {
+    s.end(JSON.stringify({ ok: true, result: { profile_id: home, ticket: 'fixture' } }) + '\n')
+  }))
+  control.listen(path.join(home, 'gateway.sock'))
+  await once(control, 'listening')
+  const pages = []
+  const recent = Array.from({ length: 34 }, (_, i) => ({ row_id: i + 300, role: 'assistant', content: 'Recent ' + i }))
+  const dashboard = require('node:http').createServer((req, res) => {
+    const url = new URL(req.url, 'http://localhost')
+    if (url.pathname !== '/api/sessions/other/messages') return res.end(JSON.stringify({ sessions: [], total: 0 }))
+    assert.equal(req.headers['x-hermes-gateway-ticket'], 'fixture')
+    assert.equal(url.searchParams.get('include_compacted'), 'true')
+    assert.equal(url.searchParams.get('order'), 'latest')
+    // Operator's older gateway uses numeric offsets, with no has_more or next_cursor.
+    assert.equal(url.searchParams.has('before_cursor'), false)
+    const offset = Number(url.searchParams.get('offset'))
+    pages.push(offset)
+    const older = Array.from({ length: 30 }, (_, i) => ({ id: i + 10, role: 'user', content: 'Archived ' + i }))
+    // A new reply shifts the offset by one. Archived 0 must appear only once.
+    const rows = offset ? [{ id: 1, role: 'user', content: 'Original question' }, older[0]] : [
+      ...Array.from({ length: 35 }, (_, i) => ({ id: i + 100, role: 'user', display_kind: 'hidden' })),
+      ...older, { id: 99, role: 'user', display_kind: 'hidden', content: 'private handoff' },
+      ...recent.map(m => ({ ...m, id: m.row_id }))
+    ]
+    res.end(JSON.stringify({ session_id: 'other', profile: url.searchParams.get('profile') || 'default', messages: rows,
+      pagination: { order: 'latest', offset, limit: 100, returned: rows.length } }))
+  })
+  dashboard.listen(0, '127.0.0.1')
+  await once(dashboard, 'listening')
   const server = new WebSocketServer({ host: '127.0.0.1', port: 0 })
   await once(server, 'listening')
   const host = '127.0.0.1:' + server.address().port
   const hermes = path.join(home, 'hermes')
-  const endpoint = { profile_id: home, instance_id: 'test', api_origin: 'http://' + host }
+  const endpoint = { profile_id: home, instance_id: 'test', api_origin: 'http://127.0.0.1:' + dashboard.address().port }
   const attach = { state: 'ready', url: 'ws://' + host, protocols: [], endpoint }
   fs.writeFileSync(hermes, "#!/bin/sh\necho '" + JSON.stringify(attach) + "'\n", { mode: 0o700 })
   fs.writeFileSync(
@@ -71,7 +101,7 @@ async function test() {
       if (method === 'session.resume')
         result = {
           session_id: params.session_id,
-          messages,
+          messages: params.session_id === 'other' ? recent : messages,
           running: true,
           revision: 1,
           execution_generation: 1,
@@ -203,6 +233,26 @@ async function test() {
     await page.getByText('Other chat', { exact: true }).first().click()
     await waitFor(() => calls('session.resume').some((f) => f.params.session_id === 'other'))
     await page.locator('.connection-card').waitFor({ state: 'hidden' })
+    const chat = page.locator('.chat-history .scroller')
+    const recentStart = page.getByText('Recent 0', { exact: true })
+    await recentStart.waitFor()
+    await recentStart.evaluate(el => Promise.all(el.closest('.msg').getAnimations().map(a => a.finished)))
+    assert.deepEqual(pages, [])
+    const position = await chat.evaluate(el => {
+      el.scrollTop = 4
+      return el.querySelector('.msg.bot p').getBoundingClientRect().top
+    })
+    await visible('Archived 29')
+    assert.equal(await recentStart.count(), 1)
+    assert(Math.abs(await recentStart.evaluate(el => el.getBoundingClientRect().top) - position) < 2)
+    assert.equal(await page.getByText('private handoff').count(), 0)
+    await chat.evaluate(el => { el.scrollTop = 0 })
+    await visible('Original question')
+    assert.deepEqual(pages, [0, 100])
+    assert.equal(await page.getByText('Archived 0', { exact: true }).count(), 1)
+    assert.equal(await chat.locator('.older-history').count(), 0)
+    assert.match(await chat.locator('.msg').first().innerText(), /Original question/)
+    console.log('Compacted history flow passed')
     event('connection.update', { ...pending, owner: { type: 'session', session_id: 'other' } })
     assert.equal(await page.locator('.connection-card').count(), 0)
     await page.locator('.bot-tile').first().click()
@@ -421,6 +471,8 @@ async function test() {
     await app?.close()
     for (const ws of server.clients) ws.terminate()
     server.close()
+    control.close()
+    dashboard.close()
     fs.rmSync(home, { recursive: true, force: true })
   }
 }
