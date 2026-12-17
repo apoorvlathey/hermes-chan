@@ -2,6 +2,7 @@
  *  `useStore(selector)`. Threads are keyed `${botId}:${rootSessionId}`. */
 import { useRef, useSyncExternalStore } from 'react'
 
+import type { ReloadMcpResult } from '../../../vendor/hermes-shared/gateway-contract.generated'
 import type { BotSettingsTab, AppConfig, BotStatus, GatewayEventEnvelope, KanbanBoardInfo, ServerRequestEnvelope, Workstream } from '../../shared/types'
 import { hermes } from './bridge'
 import { clearSettled, connection, connectionEvent, finishConnection, restoreConnection } from './connections'
@@ -105,6 +106,7 @@ export interface Thread {
   loading: boolean
   items: Item[]
   older?: OlderHistory
+  mcpReload?: McpReload
   running: boolean
   thinking: boolean
   status?: string
@@ -868,6 +870,7 @@ async function attach(key: string, botId: string, resumeId: string) {
         [key]: {
           ...s.threads[key],
           liveId: res.session_id,
+          mcpReload: current.liveId === res.session_id ? current.mcpReload : undefined,
           older,
           error: undefined,
           title: res.info?.title || s.threads[key]?.title || '',
@@ -1010,6 +1013,54 @@ export function setNewChatBot(botId: string) {
 
 // ─── sending ────────────────────────────────────────────────────────────────────────────────────
 
+interface McpReload {
+  phase: 'confirm' | 'running' | 'done' | 'failed'
+  message: string
+  sessionId?: string
+}
+
+export function dismissMcpReload(key: string) {
+  if (state.threads[key]?.mcpReload?.phase !== 'running') patchThread(key, () => ({ mcpReload: undefined }))
+}
+
+// Both gateway generations accept one-time confirmation. Ask before even
+// creating a chat, since some profiles have disabled the gateway's own prompt.
+export async function confirmMcpReload(key: string) {
+  const thread = state.threads[key]
+  const card = thread?.mcpReload
+  if (!card || card.phase !== 'confirm' || focusedKey() !== key || card.sessionId !== thread.liveId) return
+  const running: McpReload = { phase: 'running', message: 'Reloading MCP servers…' }
+  patchThread(key, () => ({ mcpReload: running }))
+  const { botId } = thread
+  let target = key
+  let sessionId = thread.liveId
+  const current = () => state.threads[target]?.mcpReload === running && state.threads[target]?.liveId === sessionId
+  const finish = (phase: McpReload['phase'], message: string) => {
+    if (current()) patchThread(target, () => ({ mcpReload: { phase, message, sessionId } }))
+  }
+  try {
+    const live = await ensureLive(key, botId)
+    target = live.key
+    sessionId = live.liveId
+    if (!current()) return
+    const result = await hermes.request<ReloadMcpResult>(botId, 'reload.mcp', { session_id: sessionId, confirm: true })
+    if (result.status === 'cancelled') return finish('done', 'MCP reload cancelled.')
+    if (result.status !== 'reloaded') return finish('failed', 'The gateway didn’t confirm the reload.')
+    const lines = [result.message || 'MCP servers reloaded.']
+    if (result.session === 'busy' && !result.message) {
+      lines.push('This chat is busy. Reopen it or reload again after the turn finishes.')
+    }
+    const missing = result.unavailable?.filter(name => !result.message?.includes(name))
+    if (missing?.length) lines.push(`Unavailable servers: ${missing.join(', ')}`)
+    finish('done', lines.join('\n'))
+  } catch (err) {
+    const reason = (err as { data?: { reason?: string } }).data?.reason
+    finish('failed', reason === 'mcp_servers_unavailable'
+      ? 'MCP servers couldn’t connect. Check Connections in bot settings.'
+      : 'Couldn’t confirm the reload. Check the gateway connection and try again.')
+  }
+}
+
 export async function send(text: string, drafts: Draft[] = []) {
   const v = state.view
   const key = focusedKey()
@@ -1020,6 +1071,23 @@ export async function send(text: string, drafts: Draft[] = []) {
 
   // `/status`, `/skill-name …`: run it rather than sending it to the model as text.
   const slash = !drafts.length && !state.replyDraft ? parseSlash(text) : null
+  // Resolve the native command before catalog lookup. Older gateways mark
+  // it advanced or omit the underscore alias from the catalog entirely.
+  if (slash) {
+    const reload = /^\/reload(?:[-_]|\s+)mcp(?:\s+([\s\S]+))?$/i.exec(text.trim())
+    if (reload) {
+      const t = state.threads[key]
+      if (t.mcpReload?.phase === 'running') return
+      const arg = reload[1]?.trim().toLowerCase()
+      if (arg === 'cancel') return dismissMcpReload(key)
+      const mcpReload: McpReload = arg && arg !== 'now'
+        ? { phase: 'failed', message: 'Use /reload mcp to review the reload or /reload mcp now to reload once.' }
+        : { phase: 'confirm', sessionId: t.liveId, message: 'This refreshes MCP servers for every chat on this profile. The next message may use more input tokens.' }
+      patchThread(key, () => ({ mcpReload }))
+      if (arg === 'now') await confirmMcpReload(key)
+      return
+    }
+  }
   if (slash && (await runSlash(key, botId, text.trim(), slash))) return
   let t = state.threads[key]
   if (!t) return

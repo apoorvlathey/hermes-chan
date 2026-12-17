@@ -8,6 +8,8 @@ import { Avatar } from './Avatar'
 import {
   answerPrompt,
   cancelReply,
+  confirmMcpReload,
+  dismissMcpReload,
   findSession,
   focusedKey,
   displayedItems,
@@ -1211,6 +1213,7 @@ export function Chat() {
   const op = useConnection(botId, thread?.liveId)
   const transport = useStore(s => s.config?.bots.find(b => b.id === botId)?.transport)
   const ownerLabel = [bot?.name,transport?.kind === 'ssh' && transport.host,transport?.profile !== bot?.name && transport?.profile].filter(Boolean).join(' · ')
+  const reload = thread?.mcpReload
   const waiting = (op && !op.settled) || prompts.length > 0
   const greeting = useMemo(() => GREETINGS[Math.floor(Math.random() * GREETINGS.length)], [key])
 
@@ -1262,7 +1265,7 @@ export function Chat() {
     reading.current = null
     if (el && stick.current) el.scrollTop = el.scrollHeight
     else if (el && anchor && anchor.key === key) el.scrollTop = el.scrollHeight - anchor.bottom
-  }, [blocks, thread?.thinking, thread?.loading, prompts.length, op?.op_id, key])
+  }, [blocks, thread?.thinking, thread?.loading, prompts.length, op?.op_id, reload, key])
 
   // Image thumbnails can resize cached messages after the first paint.
   useLayoutEffect(() => {
@@ -1383,6 +1386,24 @@ export function Chat() {
             )}
             {thread?.running && !waiting && !lastIsStreaming && <MessageStatus text={thread.status || `${bot.name} is thinking`} />}
 
+            {key && reload && (
+              <section className="prompt-card mcp-reload" aria-live="polite">
+                <div className="prompt-head">Reload MCP servers · {ownerLabel}</div>
+                <div className="prompt-desc" role={reload.phase === 'failed' ? 'alert' : 'status'}>
+                  {reload.phase === 'running' && <Spinner />} {reload.message}
+                </div>
+                {reload.phase !== 'running' && (
+                  <div className="prompt-actions">
+                    {reload.phase === 'confirm' && (
+                      <button className="primary" disabled={status !== 'ready'} onClick={() => void confirmMcpReload(key)}>
+                        Reload once
+                      </button>
+                    )}
+                    <button onClick={() => dismissMcpReload(key)}>{reload.phase === 'confirm' ? 'Cancel' : 'Dismiss'}</button>
+                  </div>
+                )}
+              </section>
+            )}
             {op && <ConnectionCard key={JSON.stringify([botId,op.sid,op.op_id])} op={op} name={ownerLabel}/>}
             {prompts.map(p => (
               <PromptCard key={p.key} prompt={p} bot={bot} />
@@ -1396,7 +1417,7 @@ export function Chat() {
       {thread?.loading && blocks.length > 0 && !thread.running && status === 'ready' && (
         <MessageStatus refresh text="Fetching latest messages…" />
       )}
-      {waiting && away && <button className="prompt-jump" onClick={() => {
+      {(waiting || reload?.phase === 'confirm') && away && <button className="prompt-jump" onClick={() => {
         const el = scroller.current
         if (el) el.scrollTop = el.scrollHeight
       }}>↓ {op && !op.settled ? 'Connection pending' : 'Response needed'}</button>}

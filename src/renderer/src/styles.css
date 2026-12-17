@@ -5851,7 +5851,7 @@ body:has(.media-viewer[open]) :is(.titlebar-drag, .chat-head, .ws-head) {
 .prompt-fields { border: 0; margin: 0; padding: 0; min-width: 0; }
 .prompt-card, .connection-row { overflow-wrap: anywhere; font-size: 13px; }
 .connection-row { margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--raise-2); }
-.connection-card .prompt-desc { white-space: pre-wrap; }
+.connection-card .prompt-desc, .mcp-reload .prompt-desc { white-space: pre-wrap; }
 .prompt-card [role=alert] { color: var(--danger); }
 .prompt-actions label { display: flex; align-items: center; gap: 4px; }
 .prompt-card button:disabled { opacity: .5; }

@@ -140,7 +140,7 @@ function chatStore(request: (...args: any[]) => Promise<any>, recentSessions: ()
     },
     './connections': load('../src/renderer/src/connections.ts', { './bridge': { hermes: { request } } }).api,
     './historyCache': { ...history, saveHistory() {}, pruneHistory() {} },
-    './slash': { parseSlash: () => null, forgetCatalog() {} }, './transcript': { isSilentReply }
+    './slash': load('../src/renderer/src/slash.ts', { './bridge': { hermes: { request } } }).api, './transcript': { isSilentReply }
   }, storage)
   store.api.getState().config = config
   return {
@@ -498,4 +498,45 @@ test('history accepts opaque cursors and legacy full pages, but rejects mismatch
   assert.equal((await bot.historyPage('tip', 1)).cursor, null)
   page.profile = 'default'
   await assert.rejects(bot.historyPage('tip', 1), /Invalid history page/)
+})
+
+test('MCP reload uses one native command for both gateway catalogs and never falls through without a catalog', async () => {
+  for (const name of ['/reload', '/reload-mcp']) {
+    const { api } = load('../src/renderer/src/slash.ts', { './bridge': { hermes: { request: async () => ({
+      pairs: [[name, 'Reload']], commands: { [name]: { desktop: 'advanced' } }
+    }) } } })
+    const catalog = await api.loadCatalog('bot')
+    assert.equal(catalog.offered.length, 1)
+    assert.equal(catalog.offered[0].name, '/reload mcp')
+    for (const alias of ['reload-mcp', 'reload_mcp']) assert.equal(api.matchCommands(catalog, alias)[0].name, '/reload mcp')
+  }
+  const pending = deferred()
+  const calls: string[] = []
+  const { api } = chatStore(async (_, method, params) => {
+    calls.push(method)
+    if (method === 'session.resume') return { session_id: params.session_id, messages: [], prompts: [] }
+    assert.equal(method, 'reload.mcp')
+    assert.equal(params.session_id, 'one')
+    assert.equal(params.confirm, true)
+    return pending.promise
+  }, async () => [])
+  await api.boot()
+  const open = (id: string) => api.openSession({ key: 'bot:' + id, botId: 'bot', id, resumeId: id })
+  open('one')
+  await tick()
+  await api.send('/reload_mcp')
+  const first = api.confirmMcpReload('bot:one')
+  await api.confirmMcpReload('bot:one')
+  await api.send('/reload-mcp now')
+  open('two')
+  await tick()
+  pending.resolve({ status: 'reloaded', message: 'Updated' })
+  await first
+  const threads = api.getState().threads
+  assert.equal(threads['bot:one'].mcpReload.message, 'Updated')
+  assert.equal(threads['bot:two'].mcpReload, undefined)
+  await api.send('/reload mcp')
+  await api.send('/reload mcp cancel')
+  assert.equal(api.getState().threads['bot:two'].mcpReload, undefined)
+  assert.deepEqual(calls, ['session.resume', 'reload.mcp', 'session.resume'])
 })

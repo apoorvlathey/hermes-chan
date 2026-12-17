@@ -91,6 +91,18 @@ async function test() {
       const { method, id, params } = rpc
       if (!method || !id) return
       let result = {}
+      if (method === 'commands.catalog') result = {
+        pairs: [['/reload-mcp', 'Reload servers'], ['/reload', 'Reload environment']],
+        commands: { '/reload-mcp': { desktop: 'advanced' }, '/reload': { desktop: 'terminal' } },
+        canon: { '/reload_mcp': '/reload-mcp' }
+      }
+      if (method === 'reload.mcp') {
+        const attempt = frames.filter(f => f.method === method).length
+        if (attempt === 4) return s.send(JSON.stringify({ jsonrpc: '2.0', id,
+          error: { code: -32000, message: 'private-marker', data: { reason: 'mcp_servers_unavailable' } } }))
+        result = { status: 'reloaded', ...(attempt === 1 ? { session: 'busy' }
+          : attempt === 2 ? { unavailable: ['demo'] } : { message: 'No server changes', session: 'unchanged' }) }
+      }
       if (method === 'runtime.describe') result = { capabilities: {}, session_create: { sources: ['gui', 'tui'] } }
       if (method === 'profiles.list')
         result = { profiles: [{ name: 'default', canonical_session: { id: 'chat', resume_id: 'chat' } },{name:'studio',display_name:'Studio'}] }
@@ -216,6 +228,36 @@ async function test() {
     assert(await python.locator('pre').evaluate(capped))
     messages.pop()
     console.log('Streaming document flow passed')
+
+    // Exercise both the menu path and literal text, even during a running turn.
+    const composer = page.locator('.composer-row textarea')
+    const reloadCard = page.locator('.mcp-reload')
+    const typeReload = async text => {
+      await composer.fill(text)
+      await composer.press('Enter')
+    }
+    await composer.fill('/reload')
+    await page.locator('.slash-name').filter({ hasText: /^\/reload mcp$/ }).click()
+    await reloadCard.getByText('Cancel').click()
+    assert.equal(calls('reload.mcp').length, 0)
+    for (const spelling of ['/reload_mcp', '/reload-mcp', '/reload mcp']) {
+      const count = calls('reload.mcp').length
+      await typeReload(spelling)
+      await button('Reload once').waitFor()
+      assert.equal(calls('reload.mcp').length, count)
+      await button('Reload once').click()
+      await visible(count === 0 ? 'Reopen it' : count === 1 ? 'Unavailable servers' : 'No server changes')
+      assert.equal(calls('reload.mcp').length, count + 1)
+      assert.deepEqual(calls('reload.mcp').at(-1).params, { session_id: 'chat', profile: 'default', confirm: true })
+      await reloadCard.getByText('Dismiss').click()
+    }
+    await typeReload('/reload mcp now')
+    await reloadCard.getByRole('alert').waitFor()
+    assert.equal(calls('reload.mcp').length, 4)
+    assert(!(await reloadCard.innerText()).includes('private-marker'))
+    await reloadCard.getByText('Dismiss').click()
+    for (const method of ['prompt.submit', 'slash.exec', 'command.dispatch']) assert.equal(calls(method).length, 0)
+    console.log('MCP reload flow passed')
 
     event('connection.update', { ...card('op1'), owner, settled: false })
     request(card('op1'))

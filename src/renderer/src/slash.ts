@@ -132,9 +132,20 @@ function buildCatalog(raw: any): Catalog {
     const t = byName.get(target)
     if (t) byName.set(alias, { ...t, name: alias, offered: false, aliasOf: target })
   }
+  // One native menu entry covers both generations of the gateway catalog.
+  const reload: SlashCommand = {
+    name: '/reload mcp', desc: 'Reload MCP servers for this profile', kind: 'command',
+    args: null, offered: true, group: 'Tools & Skills'
+  }
+  for (const name of ['/reload-mcp', '/reload_mcp']) {
+    byName.set(name, { ...reload, name, aliasOf: reload.name, offered: false })
+  }
+  byName.set(reload.name, reload)
+  const native = offered.filter(c => !['/reload-mcp', '/reload_mcp', reload.name].includes(c.name))
+  native.push(reload)
   // Skills sit after the built-in sections.
-  offered.sort((a, b) => (a.kind === b.kind ? 0 : a.kind === 'skill' ? 1 : -1))
-  return { byName, offered }
+  native.sort((a, b) => (a.kind === b.kind ? 0 : a.kind === 'skill' ? 1 : -1))
+  return { byName, offered: native }
 }
 
 /** "Switch model (usage: /model …)" → the description, with the usage kept separately. */

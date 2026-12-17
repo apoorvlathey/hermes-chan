@@ -131,10 +131,10 @@ export class BotConnection {
       if (['session.list', 'profiles.list', 'profiles.get_asset'].includes(method)) {
         return await this.read('sidebar', method, params)
       }
-      // The shared owner can serve multiple profiles. Account and MCP RPCs
-      // have no chat id to select one. Pin them to this bot on every call.
+      // Account and MCP operations affect the entire profile, including
+      // reloads requested from a specific chat. Pin them to this bot.
       const account = (params.owner as {type?: string})?.type === 'account'
-      if (account || method === 'mcp.catalog' || method.startsWith('mcp.servers.') ||
+      if (account || method === 'reload.mcp' || method === 'mcp.catalog' || method.startsWith('mcp.servers.') ||
           (method.startsWith('connectors.') && !params.owner)) {
         params = { ...params, profile: this.bot.transport.profile }
       }
@@ -145,9 +145,10 @@ export class BotConnection {
       const e = err as Error & { code?: number; data?: unknown }
       // Avoid putting credentials, OAuth codes, or links from gateway
       // diagnostics into Electron's rejected IPC logs.
-      if (/^(connection\.|connectors\.|mcp\.servers\.)/.test(method)) {
+      if (method === 'reload.mcp' || /^(connection\.|connectors\.|mcp\.servers\.)/.test(method)) {
         const d = e.data as {reason?: string; data?: {reason?: string}} | undefined
-        const reason = (d?.reason ?? d?.data?.reason)?.toLowerCase() === 'unknown_operation' ? 'unknown_operation' : undefined
+        const code = (d?.reason ?? d?.data?.reason)?.toLowerCase()
+        const reason = code === 'unknown_operation' || code === 'mcp_servers_unavailable' ? code : undefined
         throw Error(JSON.stringify({ message: 'Connection request failed', code: e.code, data: { reason } }))
       }
       // Errors cross IPC as plain objects; keep the bits the UI reads.
