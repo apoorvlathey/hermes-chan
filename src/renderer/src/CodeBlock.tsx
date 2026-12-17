@@ -35,6 +35,7 @@ const LANG_NAMES: Record<string, string> = {
   sol: 'Solidity',
   solidity: 'Solidity',
   diff: 'Diff',
+  txt: 'Text',
   text: 'Text',
   plaintext: 'Text'
 }
@@ -64,10 +65,22 @@ async function copyText(text: string) {
 
 export function CodeBlock({ children }: { children?: ReactNode }) {
   const [copied, setCopied] = useState(false)
+  const [expanded, setExpanded] = useState(false)
   const lang = languageOf(children)
-  const markdown = lang === 'md' || lang === 'markdown'
-  const { ref: pre, measure, className } = useScrollEdges<HTMLPreElement>(markdown)
+  const { ref: pre, measure, className, overflowing } = useScrollEdges<HTMLPreElement>()
   const label = lang ? (LANG_NAMES[lang] ?? lang) : null
+
+  const toggleExpanded = () => {
+    // Keep the shortened block in view when collapsing from a pinned header.
+    if (expanded) {
+      const block = pre.current?.closest('.code-block')
+      const header = block?.querySelector('.code-head')
+      if (block && header && header.getBoundingClientRect().top > block.getBoundingClientRect().top + 1) {
+        block.scrollIntoView({ block: 'start' })
+      }
+    }
+    setExpanded(value => !value)
+  }
 
   const copy = async () => {
     const text = pre.current?.innerText.replace(/\n$/, '') ?? ''
@@ -77,20 +90,21 @@ export function CodeBlock({ children }: { children?: ReactNode }) {
   }
 
   return (
-    <div className="code-block">
+    <div className={expanded ? 'code-block expanded' : 'code-block'}>
       <div className="code-head">
         <span className="code-lang">{label}</span>
-        <button className={`code-copy ${copied ? 'done' : ''}`} onClick={() => void copy()} title="Copy code" aria-label="Copy code">
+        {(overflowing || expanded) && (
+          <button className="code-action" aria-expanded={expanded} onClick={toggleExpanded}>
+            {expanded ? 'Collapse' : 'Expand'}
+          </button>
+        )}
+        <button className={`code-action code-copy ${copied ? 'done' : ''}`} onClick={() => void copy()} title="Copy code" aria-label="Copy code">
           {copied ? '✓ Copied' : 'Copy'}
         </button>
       </div>
-      {markdown ? (
-        <div className={`markdown-scroll ${className}`}>
-          <pre ref={pre} onScroll={measure}>{children}</pre>
-        </div>
-      ) : (
-        <pre ref={pre}>{children}</pre>
-      )}
+      <div className={`code-scroll ${className}`}>
+        <pre ref={pre} onScroll={measure}>{children}</pre>
+      </div>
     </div>
   )
 }
