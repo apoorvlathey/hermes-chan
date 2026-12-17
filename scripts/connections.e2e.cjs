@@ -150,7 +150,11 @@ async function test() {
       args: ['.'],
       env: { ...process.env, HERMESCHAN_DEMO: '0', HERMESCHAN_HOME: home }
     })
-    await app.evaluate(({ shell }) => {
+    await app.evaluate(({ shell, ipcMain }) => {
+      ipcMain.removeHandler('setup:scan-local')
+      ipcMain.handle('setup:scan-local', () => ({ ok: true, profiles: ['default', 'studio'] }))
+      ipcMain.removeHandler('setup:ssh-hosts')
+      ipcMain.handle('setup:ssh-hosts', () => [])
       global.opens = []
       shell.openExternal = async (url) => {
         global.opens.push(url)
@@ -459,6 +463,10 @@ async function test() {
     await page.waitForFunction(() => !matchMedia('(prefers-color-scheme: dark)').matches)
     await settings.getByRole('switch', {name:'Notify me of new replies'}).click()
     await settings.locator('input[role=switch]:disabled').last().waitFor()
+    await settings.getByRole('button', { name: 'Manage Bots…' }).click()
+    await page.locator('.su-bar-title', { hasText: 'Bots' }).waitFor()
+    await button('Cancel').click()
+    await page.locator('.su-bar-title').waitFor({ state: 'hidden' })
     await settings.close()
     const reopening = app.waitForEvent('window', { timeout: 5000 })
     await app.evaluate(({Menu}) => {

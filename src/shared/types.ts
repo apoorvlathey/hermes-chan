@@ -153,6 +153,7 @@ export type BotSettingsTab = 'connections' | 'profile' | 'soul' | 'skills' | 'to
 export interface SettingsTarget { botId: string; tab: BotSettingsTab }
 
 export interface HermesBridge {
+  manageBots(): void
   openPreferences(target?: SettingsTarget): Promise<void>
   settingsReady(): Promise<SettingsTarget | null>
   onSettingsConfig(cb: (config: AppConfig) => void): () => void

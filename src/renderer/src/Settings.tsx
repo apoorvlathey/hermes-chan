@@ -123,7 +123,10 @@ function GlobalSettings() {
 
   return (
     <main className="preferences">
-      <h1>Global settings</h1>
+      <header className="preferences-header">
+        <h1>Global settings</h1>
+        <button className="su-btn" onClick={() => window.hermes.manageBots()}>Manage Bots…</button>
+      </header>
       {prefs && (
         <>
           <h2>Appearance</h2>

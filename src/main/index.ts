@@ -291,6 +291,8 @@ function menuCommand(command: MenuCommand) {
   }
 }
 
+ipcMain.on('app:manage-bots', menuCommand('manage-bots'))
+
 function installMenu() {
   Menu.setApplicationMenu(Menu.buildFromTemplate([
     { label: app.name, submenu: [

@@ -34,6 +34,7 @@ const bridge: HermesBridge = {
   onProfileSaved: listen('preferences:saved'),
   preferences: () => ipcRenderer.invoke('preferences:get'),
   savePreferences: next => ipcRenderer.invoke('preferences:save', next),
+  manageBots: () => ipcRenderer.send('app:manage-bots'),
   onMenuCommand: listen('app:command'),
   openAuthorization: url => ipcRenderer.invoke('hermes:authorize', url),
   startMcp: (bot, name) => ipcRenderer.invoke('hermes:mcp-start', bot, name),
