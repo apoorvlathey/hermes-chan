@@ -540,3 +540,59 @@ test('MCP reload uses one native command for both gateway catalogs and never fal
   assert.equal(api.getState().threads['bot:two'].mcpReload, undefined)
   assert.deepEqual(calls, ['session.resume', 'reload.mcp', 'session.resume'])
 })
+
+test('a missing profile summary still opens the hidden Bot Chat at its current tip', async () => {
+  const { api, expire } = chatStore(async (_, method, params) => {
+    if (method === 'profiles.list') return { profiles: [{ name: 'default', canonical_session: null }] }
+    if (method === 'session.list' && params.title === 'Bot Chat' && params.include_hidden)
+      return { sessions: [{ id: 'home', resolved_id: 'tip', root_title: 'Bot Chat' }] }
+    if (method === 'session.resume' && params.session_id === 'tip')
+      return { session_id: 'tip', messages: [{ role: 'assistant', content: 'previous answer' }] }
+    return { sessions: [] }
+  }, async () => [])
+  await api.boot()
+  api.scheduleRefresh('bot')
+  expire()
+  await tick()
+  assert.equal(api.focusedKey(), 'bot:home')
+  assert.equal(api.getState().threads['bot:home'].items[0].text, 'previous answer')
+})
+
+test('the first Bot Chat send stays focused through creation, stale refresh, streaming and completion', async () => {
+  const calls: any[] = []
+  const stale = deferred()
+  let refreshes = 0
+  const { api, expire, emit } = chatStore(async (_, method, params) => {
+    calls.push({ method, params })
+    if (method === 'profiles.list') {
+      if (++refreshes === 2) return stale.promise
+      return { profiles: [{ name: 'default' }] }
+    }
+    if (method === 'session.create') return { session_id: 'tip', stored_session_id: 'root',
+      messages: [{ role: 'assistant', content: 'existing history' }] }
+    if (method === 'prompt.submit') return { status: 'started' }
+    return { sessions: [] }
+  }, async () => [])
+  await api.boot()
+  api.scheduleRefresh('bot')
+  expire()
+  await tick()
+  api.scheduleRefresh('bot')
+  expire()
+  await api.send('hello')
+  const focused = () => api.getState().threads[api.focusedKey()]
+  assert.equal(api.focusedKey(), 'bot:root')
+  assert.equal(focused().items[0].text, 'existing history')
+  assert.equal(focused().items[1].text, 'hello')
+  assert.equal(focused().thinking, true)
+  assert.equal(calls.find(c => c.method === 'session.create').params.title, 'Bot Chat')
+  assert.equal(calls.filter(c => c.method === 'prompt.submit').length, 1)
+  assert.equal(calls.find(c => c.method === 'prompt.submit').params.session_id, 'tip')
+  stale.resolve({ profiles: [{ name: 'default', canonical_session: null }] })
+  await tick()
+  emit({ type: 'message.delta', session_id: 'tip', payload: { text: 'typing' } })
+  assert.equal(focused().items.at(-1).text, 'typing')
+  emit({ type: 'message.complete', session_id: 'tip', payload: { text: 'answered' } })
+  assert.equal(focused().items.at(-1).text, 'answered')
+  assert.equal(focused().running, false)
+})

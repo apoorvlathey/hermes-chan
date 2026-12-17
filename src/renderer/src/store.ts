@@ -442,12 +442,30 @@ async function refreshBot(botId: string, profileOnly = false) {
   if (!cfg) return
   const profile = cfg.transport.profile
   try {
+    const initialChat = state.bots[botId]?.canonical
     const pinSnapshot = new Map(pinVersions)
     const profiles = await hermes.request<{ profiles: any[] }>(botId, 'profiles.list', {})
     if (profileOnly && !state.config?.bots.some(b=>sidebarKey(b)===sidebarKey(cfg))) return
     const p = profiles.profiles.find(x => x.name === profile) ?? profiles.profiles.find(x => x.is_default)
     const meta = p?.ui_meta?.['hermes-bots'] ?? {}
-    const canon = p?.canonical_session
+    // The roster can omit an existing Bot Chat. The ordinary picker also
+    // excludes hidden sessions, so use Desktop's exact title lookup.
+    let canon = p?.canonical_session
+    if (!canon && !profileOnly) {
+      const registry = await hermes.request<{ sessions: any[] }>(botId, 'session.list', {
+        title: 'Bot Chat', include_hidden: true
+      }).catch(() => null)
+      canon = registry?.sessions?.find(r => r.id && (r.root_title || r.title) === 'Bot Chat')
+    }
+    const currentChat = state.bots[botId]?.canonical
+    const active = currentChat && state.threads[threadKey(botId, currentChat.id)]
+    // A refresh can straddle a titled create. Never switch the view out
+    // from under the pending send or detach a live chat on a partial read.
+    if (creating.has(`${botId}:botchat`) || currentChat !== initialChat ||
+        (!canon && (active?.liveId || profileOnly))) {
+      canon = currentChat && { id: currentChat.id, resolved_id: currentChat.resumeId,
+        last_active: currentChat.lastActive, preview: currentChat.preview }
+    }
     const bot: Bot = {
       id: botId,
       // The bot's title (what Hermes's desktop app shows and our settings edit) wins over the CLI label.
@@ -1164,14 +1182,20 @@ async function createOrReuse(key: string, botId: string) {
   let t = state.threads[key]
   if (t.liveId) return { liveId: t.liveId, key }
   const pick = createParamsFor(t.model)
-  const created = await hermes.request<any>(botId, 'session.create', pick.params)
+  // A titled create atomically opens the existing Bot Chat or creates it.
+  // A later session.title can lose the title race and strand the first turn.
+  const params = t.isBotChat ? { ...pick.params, title: 'Bot Chat' } : pick.params
+  const created = await hermes.request<any>(botId, 'session.create', params)
   const liveId = created.session_id as string
+  noteFence(botId, liveId, created.revision, created.execution_generation)
   await applyFastAfterCreate(botId, liveId, pick.fast)
-  // Bot Mode finds a bot's forever-chat by this exact title.
-  if (t.isBotChat) await hermes.request(botId, 'session.title', { session_id: liveId, title: 'Bot Chat' }).catch(() => undefined)
   const rootId = (created.stored_session_id || created.info?.stored_session_id || liveId) as string
   const finalKey = threadKey(botId, rootId)
   t = state.threads[key]
+  if (t.isBotChat && created.messages?.length) {
+    const { items, older } = historyWindow({ ...t, items: [] }, liveId, created.messages, created.stored_messages)
+    t = { ...t, items: [...items, ...t.items], older }
+  }
   const first = t.items.find(i => i.kind === 'user')
   const row: SessionRow = { key: finalKey, botId, id: rootId, resumeId: liveId, title: '',
     preview: first?.text || 'New chat', source: 'local', lastReply: '', lastActive: Date.now() / 1000,
@@ -1183,6 +1207,10 @@ async function createOrReuse(key: string, botId: string) {
     threads[finalKey] = { ...t, key: finalKey, rootId, liveId, isBotChat: t.isBotChat }
     return {
       threads,
+      // focusedKey derives the bot view from canonical.id. Publish the
+      // identity in the same update that removes the temporary thread.
+      ...(t.isBotChat ? { bots: { ...s.bots, [botId]: { ...s.bots[botId],
+        canonical: { id: rootId, resumeId: liveId, lastActive: row.lastActive } } } } : {}),
       live: { ...s.live, [`${botId}:${liveId}`]: finalKey },
       view: t.isBotChat || focusedKey(s) !== key ? s.view : { kind: 'session', key: finalKey },
       ...(!t.isBotChat ? { sessions: { ...s.sessions, [botId]: [row, ...(s.sessions[botId] ?? []).filter(r => r.key !== finalKey)] } } : {}),

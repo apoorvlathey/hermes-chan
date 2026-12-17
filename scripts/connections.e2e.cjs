@@ -103,7 +103,11 @@ async function test() {
         result = { status: 'reloaded', ...(attempt === 1 ? { session: 'busy' }
           : attempt === 2 ? { unavailable: ['demo'] } : { message: 'No server changes', session: 'unchanged' }) }
       }
-      if (method === 'runtime.describe') result = { capabilities: {}, session_create: { sources: ['gui', 'tui'] } }
+      if (method === 'runtime.describe') result = { capabilities: {}, session_create: { sources: ['gui', 'tui'], parameters: ['source', 'request_id', 'title'] } }
+      if (method === 'session.create') {
+        socket = s
+        result = { session_id: 'studio-chat', stored_session_id: 'studio-root', messages: [] }
+      }
       if (method === 'profiles.list')
         result = { profiles: [{ name: 'default', canonical_session: { id: 'chat', resume_id: 'chat' } },{name:'studio',display_name:'Studio'}] }
       if (method === 'session.list')
@@ -537,6 +541,23 @@ async function test() {
       false
     )
     console.log('Connection flow passed')
+    await reopened.close()
+    await page.bringToFront()
+    await page.locator('.bot-tile').filter({ hasText: 'Studio' }).click()
+    await composer.fill('My first studio message')
+    await composer.press('Enter')
+    await waitFor(() => calls('prompt.submit').length)
+    assert.equal(calls('session.create').at(-1).params.title, 'Bot Chat')
+    assert.equal(calls('prompt.submit').at(-1).params.session_id, 'studio-chat')
+    await visible('My first studio message')
+    await visible('Studio is thinking')
+    event('message.delta', { text: 'Studio typing' }, 'studio-chat')
+    await visible('Studio typing')
+    event('message.complete', { text: 'Studio replied' }, 'studio-chat')
+    await visible('Studio replied')
+    await visible('My first studio message')
+    assert.equal(calls('prompt.submit').length, 1)
+    console.log('First Bot Chat flow passed')
   } catch (e) {
     console.error(
       frames.map((f) => f.method),
