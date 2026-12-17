@@ -146,6 +146,7 @@ export interface AppPreferences {
   theme: 'light' | 'dark' | 'system'
   notifications: boolean
   previews: boolean
+  autoPinNewChats: boolean
 }
 
 export type MenuCommand = 'new-chat' | 'search' | 'manage-bots'

@@ -13,6 +13,7 @@ import {
   findSession,
   botForProfile,
   focusedKey,
+  hostLabel,
   displayedItems,
   loadOlder,
   onPrefill,
@@ -1269,7 +1270,8 @@ export function Chat() {
 
   const isNew = view.kind === 'new' || (thread && !thread.liveId && thread.items.length === 0 && !thread.loading)
   const title = view.kind === 'bot' ? bot.name : thread?.title || (view.kind === 'new' ? 'New chat' : 'Untitled chat')
-  const subtitle = view.kind === 'bot' ? 'Bot Chat' : bot.name
+  const context = view.kind === 'bot' ? 'Bot Chat' : bot.name
+  const subtitle = transport ? `${context} · ${hostLabel(transport)}` : context
   const lastIsStreaming = (() => {
     const last = thread?.items[thread.items.length - 1]
     return last?.kind === 'assistant' && last.streaming
@@ -1315,7 +1317,7 @@ export function Chat() {
         </button>
         <div className="chat-titles">
           <div className="chat-title">{title}</div>
-          <div className="chat-sub">{subtitle}</div>
+          <div className="chat-sub" title={subtitle}>{subtitle}</div>
         </div>
         <ModelPicker threadKey={key} bot={bot} />
         <WorkstreamsToggle />

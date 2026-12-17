@@ -3,7 +3,7 @@ import type { AppPreferences, SettingsTarget } from '../../shared/types'
 
 import { Avatar } from './Avatar'
 import { BotSettings } from './BotSettings'
-import { bootSettings, useStore } from './store'
+import { bootSettings, hostLabel, useStore } from './store'
 
 export function Settings() {
   const [target, setTarget] = useState<SettingsTarget | null>(null)
@@ -72,11 +72,7 @@ export function Settings() {
               <span className="settings-label">
                 {bot.name}
                 <small>
-                  {statuses[id]?.state === 'ready'
-                    ? transport.kind === 'ssh'
-                      ? transport.host
-                      : 'This Mac'
-                    : 'Offline'}
+                  {statuses[id]?.state === 'ready' ? hostLabel(transport) : 'Offline'}
                 </small>
               </span>
             </button>
@@ -148,6 +144,19 @@ function GlobalSettings() {
                 {theme === 'system' ? 'System' : theme === 'dark' ? 'Dark' : 'Light'}
               </label>
             ))}
+          </div>
+          <h2>Chats</h2>
+          <div className="preference-group">
+            <label>
+              Auto-pin new chats
+              <input
+                type="checkbox"
+                role="switch"
+                checked={prefs.autoPinNewChats}
+                disabled={saving}
+                onChange={e => void save({ autoPinNewChats: e.target.checked })}
+              />
+            </label>
           </div>
           <h2>Notifications</h2>
           <div className="preference-group">

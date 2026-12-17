@@ -3,13 +3,14 @@ import path from 'node:path'
 import { app, BrowserWindow, dialog, ipcMain, nativeTheme } from 'electron'
 import type { AppPreferences, SettingsTarget } from '../shared/types'
 
-const defaults: AppPreferences = { theme: 'system', notifications: true, previews: true }
+const defaults: AppPreferences = { theme: 'system', notifications: true, previews: true, autoPinNewChats: false }
 const file = () => path.join(app.getPath('userData'), 'preferences.json')
 function validate(p: Partial<AppPreferences>): AppPreferences {
   return {
     theme: p?.theme === 'dark' || p?.theme === 'light' ? p.theme : 'system',
     notifications: typeof p?.notifications === 'boolean' ? p.notifications : defaults.notifications,
-    previews: typeof p?.previews === 'boolean' ? p.previews : defaults.previews
+    previews: typeof p?.previews === 'boolean' ? p.previews : defaults.previews,
+    autoPinNewChats: p?.autoPinNewChats === true
   }
 }
 

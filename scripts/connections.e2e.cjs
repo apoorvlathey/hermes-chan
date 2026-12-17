@@ -55,6 +55,7 @@ async function test() {
     resumeRequests = []
   const messages = [{ role: 'user', content: 'hello' }]
   const frames = []
+  const incoming = []
   const send = (frame) => socket.send(JSON.stringify({ jsonrpc: '2.0', ...frame }))
   const event = (type, payload, session_id = 'chat') =>
     send({ method: 'event', params: { type, session_id, payload } })
@@ -106,13 +107,16 @@ async function test() {
       if (method === 'runtime.describe') result = { capabilities: {}, session_create: { sources: ['gui', 'tui'], parameters: ['source', 'request_id', 'title'] } }
       if (method === 'session.create') {
         socket = s
-        result = { session_id: 'studio-chat', stored_session_id: 'studio-root', messages: [] }
+        const n = frames.filter(f => f.method === method).length
+        result = params.title === 'Bot Chat'
+          ? { session_id: 'studio-chat', stored_session_id: 'studio-root', messages: [] }
+          : { session_id: 'manual-' + n, stored_session_id: 'root-' + n, messages: [] }
       }
       if (method === 'profiles.list')
         result = { profiles: [{ name: 'default', canonical_session: { id: 'chat', resume_id: 'chat' } },{name:'studio',display_name:'Studio'}] }
       if (method === 'session.list')
         result = {
-          sessions: [{ id: 'other', title: 'Other chat', message_count: 2, source: 'gui', last_active: 1 }]
+          sessions: [...incoming, { id: 'other', title: 'Other chat', message_count: 2, source: 'gui', last_active: 1 }]
         }
       if (method === 'session.resume')
         result = {
@@ -461,6 +465,10 @@ async function test() {
     await page.waitForFunction(() => matchMedia('(prefers-color-scheme: dark)').matches)
     await settings.getByText('Light', {exact:true}).click()
     await page.waitForFunction(() => !matchMedia('(prefers-color-scheme: dark)').matches)
+    const autoPin = settings.getByRole('switch', { name: 'Auto-pin new chats' })
+    assert.equal(await autoPin.isChecked(), false)
+    await autoPin.click()
+    await settings.locator('input[role=switch]:checked:enabled').first().waitFor()
     await settings.getByRole('switch', {name:'Notify me of new replies'}).click()
     await settings.locator('input[role=switch]:disabled').last().waitFor()
     await settings.getByRole('button', { name: 'Manage Bots…' }).click()
@@ -475,6 +483,7 @@ async function test() {
     })
     const reopened = await reopening
     await reopened.getByText('Appearance').waitFor({timeout:5000})
+    assert.equal(await reopened.getByRole('switch', { name: 'Auto-pin new chats' }).isChecked(), true)
     assert.equal(await reopened.getByRole('radio',{name:'Light'}).isChecked(),true)
     assert.equal(await reopened.getByRole('switch',{name:'Show message previews'}).isDisabled(),true)
     await reopened.getByText('System', {exact:true}).click()
@@ -593,6 +602,43 @@ async function test() {
     assert(!calls('session.resume').some(f => f.params.session_id === 'studio'))
     await visible('Recent 0')
     console.log('Session link navigation passed')
+
+    const pins = () => calls('session.mutate').filter(f => f.params.operation === 'sidebar')
+    const pinned = page.locator('.pinned-section .session')
+    const startChat = async text => {
+      await page.locator('.new-chat').click()
+      await composer.fill(text)
+      await composer.press('Enter')
+      await waitFor(() => calls('prompt.submit').some(f => f.params.text === text))
+    }
+    incoming.push({ id: 'worker', title: 'Automated workstream', message_count: 1, source: 'workstream', last_active: 2 })
+    event('sessions.changed', {})
+    await page.getByText('Automated workstream', { exact: true }).first().waitFor()
+    await composer.fill('Follow up in existing chat')
+    await composer.press('Enter')
+    await waitFor(() => calls('prompt.submit').some(f => f.params.text === 'Follow up in existing chat'))
+    assert.equal(pins().length, 0)
+    for (const [index, text] of ['First manual chat', 'Second manual chat'].entries()) {
+      await startChat(text)
+      await waitFor(() => pins().length === index + 1)
+      assert.equal(pins()[index].params.session_id, calls('prompt.submit').at(-1).params.session_id)
+      assert.deepEqual(pins()[index].params.payload, { pinned: true })
+      assert.match(await pinned.first().innerText(), new RegExp(text))
+    }
+    assert.match(await pinned.nth(1).innerText(), /First manual chat/)
+    const opening = app.waitForEvent('window', { timeout: 5000 })
+    await page.keyboard.press('Meta+Comma')
+    const globalSettings = await opening
+    globalSettings.setDefaultTimeout(5000)
+    await globalSettings.getByRole('switch', { name: 'Auto-pin new chats' }).click()
+    await globalSettings.locator('input[role=switch]:enabled:not(:checked)').first().waitFor()
+    await globalSettings.close()
+    await page.bringToFront()
+    await startChat('Unpinned manual chat')
+    await page.locator('.session').filter({ hasText: 'Unpinned manual chat' }).waitFor()
+    assert.equal(await pinned.count(), 2)
+    assert.equal(pins().length, 2)
+    console.log('Auto-pin flow passed')
   } catch (e) {
     console.error(
       frames.map((f) => f.method),

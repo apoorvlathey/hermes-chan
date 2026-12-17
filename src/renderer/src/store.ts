@@ -3,7 +3,7 @@
 import { useRef, useSyncExternalStore } from 'react'
 
 import type { ReloadMcpResult } from '../../../vendor/hermes-shared/gateway-contract.generated'
-import type { BotSettingsTab, AppConfig, BotStatus, GatewayEventEnvelope, KanbanBoardInfo, ServerRequestEnvelope, Workstream } from '../../shared/types'
+import type { BotSettingsTab, AppConfig, BotConfig, BotStatus, GatewayEventEnvelope, KanbanBoardInfo, ServerRequestEnvelope, Workstream } from '../../shared/types'
 import { hermes } from './bridge'
 import { clearSettled, connection, connectionEvent, finishConnection, restoreConnection } from './connections'
 import { pruneHistory, readHistory, saveHistory } from './historyCache'
@@ -102,6 +102,8 @@ export interface Thread {
   liveId?: string
   title: string
   isBotChat: boolean
+  /** Only New Chat drafts carry this through session creation, never synced chats or workstreams. */
+  awaitingFirstSend?: boolean
   /** History is pending, even when a cached transcript is already visible. */
   loading: boolean
   items: Item[]
@@ -1016,7 +1018,7 @@ export function newChat(botId?: string) {
   for (const t of Object.values(threads)) {
     if (!t.isBotChat && !t.rootId && !t.liveId && !t.items.length) delete threads[t.key]
   }
-  threads[key] = { key, botId: id, title: '', isBotChat: false, loading: false, items: [], running: false, thinking: false }
+  threads[key] = { key, botId: id, title: '', isBotChat: false, awaitingFirstSend: true, loading: false, items: [], running: false, thinking: false }
   set({ threads, view: { kind: 'new', botId: id, key }, search: '' })
 }
 
@@ -1240,6 +1242,14 @@ async function submitText(botId: string, liveId: string, body: string, uploaded:
   }
   const thread = state.threads[state.live[`${botId}:${liveId}`]]
   if (thread?.running) cacheThread(thread)
+  if (thread?.awaitingFirstSend) {
+    patchThread(thread.key, () => ({ awaitingFirstSend: false }))
+    void window.hermes.preferences().then(prefs => {
+      if (!prefs.autoPinNewChats) return
+      const row = state.sessions[botId]?.find(r => r.key === thread.key)
+      if (row) return setPinned(row, true, 0)
+    }).catch(err => console.warn('Auto-pin failed', err))
+  }
   scheduleRefresh(botId, 1500)
 }
 
@@ -2012,6 +2022,10 @@ export async function loadWorkstreams(botId: string) {
 
 // ─── kanban ─────────────────────────────────────────────────────────────────────────────────────
 
+export function hostLabel(transport: BotConfig['transport']) {
+  return transport.kind === 'ssh' ? transport.host : 'This Mac'
+}
+
 /** Kanban boards live on a host and every profile there shares them, so bots are grouped by host. */
 export function hostKey(botId: string, s: State = state): string {
   const t = s.config?.bots.find(b => b.id === botId)?.transport
@@ -2033,7 +2047,7 @@ export function kanbanHosts(s: State = state): { key: string; label: string; bot
     const name = s.bots[b.id]?.name ?? b.name ?? b.id
     const h = hosts.get(key)
     if (!h) {
-      hosts.set(key, { key, label: b.transport.kind === 'ssh' ? b.transport.host : 'This Mac', botId: b.id, bots: [name] })
+      hosts.set(key, { key, label: hostLabel(b.transport), botId: b.id, bots: [name] })
       continue
     }
     h.bots.push(name)
