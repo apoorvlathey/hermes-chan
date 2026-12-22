@@ -5459,12 +5459,43 @@ button.ghost {
   color: var(--text-2);
 }
 
-.bs-soul textarea {
+.bs-soul-editor {
+  position: relative;
   flex: 1;
   min-height: 0;
-  padding: 12px 14px;
+}
+
+.bs-soul textarea,
+.bs-soul-gutter {
+  position: absolute;
+  inset: 0;
+  height: 100%;
+  padding: 12px 14px 12px var(--gutter);
   font: 12.5px/1.65 var(--mono);
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
+  scrollbar-gutter: stable;
   overflow-y: auto;
+}
+
+.bs-soul-gutter {
+  z-index: 1;
+  border: 1px solid transparent;
+  overflow: hidden;
+  pointer-events: none;
+  visibility: hidden;
+}
+
+.bs-soul-gutter > div {
+  position: relative;
+}
+
+.bs-soul-gutter > div::before {
+  content: attr(data-line);
+  position: absolute;
+  right: calc(100% + 1.5ch);
+  visibility: visible;
+  color: var(--text-3);
 }
 
 .bs-soul-meta {

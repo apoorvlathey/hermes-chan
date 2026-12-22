@@ -330,13 +330,28 @@ function ProfileTab({ draft, set }: { draft: Draft; set: (p: Partial<Draft>) => 
 }
 
 function SoulTab({ soul, onChange }: { soul: string; onChange: (s: string) => void }) {
-  const lines = soul ? soul.split('\n').length : 0
+  const gutter = useRef<HTMLDivElement>(null)
+  const rows = soul.split(/\r\n?|\n/)
+  const lines = soul ? rows.length : 0
   return (
     <div className="bs-soul">
       <p className="bs-hint">
         <code>SOUL.md</code> is the bot’s personality and standing instructions, read at the start of every chat. New chats use your changes; chats already open keep the version they started with.
       </p>
-      <textarea value={soul} onChange={e => onChange(e.target.value)} spellCheck={false} placeholder="You are…" aria-label="SOUL.md" />
+      <div className="bs-soul-editor" style={{ '--gutter': `${Math.max(2, String(rows.length).length) + 3}ch` } as React.CSSProperties}>
+        {/* Mirror the textarea's wrapping so only the first visual row gets a number. */}
+        <div className="bs-soul-gutter" ref={gutter} aria-hidden="true">
+          {rows.map((row, index) => <div key={index} data-line={index + 1}>{row || '\u00a0'}</div>)}
+        </div>
+        <textarea
+          value={soul}
+          onChange={e => onChange(e.target.value)}
+          onScroll={e => { if (gutter.current) gutter.current.scrollTop = e.currentTarget.scrollTop }}
+          spellCheck={false}
+          placeholder="You are…"
+          aria-label="SOUL.md"
+        />
+      </div>
       <div className="bs-soul-meta">
         {lines} line{lines === 1 ? '' : 's'} · {soul.length.toLocaleString()} characters · ⌘S to save
       </div>
