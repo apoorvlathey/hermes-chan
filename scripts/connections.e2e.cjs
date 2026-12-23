@@ -48,7 +48,7 @@ async function test() {
   fs.writeFileSync(hermes, "#!/bin/sh\necho '" + JSON.stringify(attach) + "'\n", { mode: 0o700 })
   fs.writeFileSync(
     path.join(home, 'config.json'),
-    JSON.stringify({ bots: [{ id: 'test', transport: { kind: 'local', profile: 'default', hermes } }, { id:'second',transport:{kind:'local',profile:'studio',hermes} }] })
+    JSON.stringify({ googleApproval: { botId: 'test', host: 'fixture', owner: 'fixture' }, bots: [{ id: 'test', transport: { kind: 'local', profile: 'default', hermes } }, { id:'second',transport:{kind:'local',profile:'studio',hermes} }] })
   )
   let app, page, socket, pending
   let resumePrompts = [],
@@ -171,6 +171,35 @@ async function test() {
     const visible = (text) => page.getByText(text, { exact: false }).first().waitFor()
     const calls = (method) => frames.filter((f) => f.method === method)
     await waitFor(() => calls('session.resume').length)
+    // Fake only the private owner channel, never contact a real Google account.
+    await app.evaluate(({ ipcMain, BrowserWindow }) => {
+      global.decisions = []
+      ipcMain.removeHandler('google:answer')
+      ipcMain.handle('google:answer', (e, ids, allow) => {
+        global.decisions.push([ids, allow])
+        e.sender.send('google:pending', [])
+      })
+      const cards = ['a', 'b'].map(id => ({
+        id, product: 'gmail', tool: 'update_message_labels', args: { messageId: id, removeLabelIds: ['INBOX'] },
+        question: 'Allow once for this email?', message: 'Fixture receipt ' + id
+      }))
+      BrowserWindow.getAllWindows()[0].webContents.send('google:pending', cards)
+    })
+    await visible('Fixture receipt b')
+    assert.equal(await button('Always allow').count(), 0)
+    await button('Allow all 2 once').click()
+    await app.evaluate(({ BrowserWindow }) => {
+      BrowserWindow.getAllWindows()[0].webContents.send('google:pending', [{
+        id: 'c', product: 'calendar', tool: 'create_event', args: { summary: 'Sample' },
+        question: 'Allow this event?', message: 'Sample event'
+      }])
+    })
+    await visible('Allow this event?')
+    await button('Deny').click()
+    await button('Deny').waitFor({state: 'hidden'})
+    assert.deepEqual(await app.evaluate(() => global.decisions), [[['a','b'],true],[['c'],false]])
+    assert.deepEqual(await app.evaluate(() => global.opens), [])
+    console.log('Google approval cards passed')
     // A document may arrive inside a plain text fence, without a Markdown language hint.
     const start = 'Intro\n\n```text\n# Document\n'
     const body = 'Paragraph with wrapped text. '.repeat(180)

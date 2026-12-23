@@ -27,6 +27,9 @@ const unwrap = async <T>(p: Promise<T>): Promise<T> => {
 }
 
 const bridge: HermesBridge = {
+  googlePending: () => ipcRenderer.invoke('google:pending'),
+  onGooglePending: listen('google:pending'),
+  googleAnswer: (ids, allow) => ipcRenderer.invoke('google:answer', ids, allow),
   openPreferences: target => ipcRenderer.invoke('preferences:open', target),
   settingsReady: () => ipcRenderer.invoke('preferences:ready'),
   onSettingsConfig: listen('preferences:config'),

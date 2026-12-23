@@ -6,6 +6,7 @@ import { app, BrowserWindow, ipcMain, Menu, Notification, powerMonitor, shell } 
 
 import type { AppConfig, BotConfig, BotStatus, ContextMenuItem, GatewayEventEnvelope, MenuCommand, ReplyNotice, ServerRequestEnvelope } from '../shared/types'
 import { disposeOAuth, endMcp, openAuthorization, startMcp } from './authorization'
+import { watchGoogle } from './googleApprovals'
 import { BotConnection, friendlyError } from './bots'
 import { CONFIG_PATH, loadConfig, saveConfig } from './config'
 import { kanbanBoard, kanbanBoards, kanbanReply, kanbanTask } from './kanban'
@@ -67,7 +68,23 @@ function createWindow() {
   else void win.loadFile(path.join(import.meta.dirname, '../renderer/index.html'), DEMO ? { query: { demo: DEMO_Q } } : undefined)
 }
 
+let google: ReturnType<typeof watchGoogle> | undefined
+ipcMain.handle('google:pending', e => e.sender === win?.webContents ? google?.snapshot() ?? [] : [])
+ipcMain.handle('google:answer', (e, ids: string[], allow: boolean) => {
+  if (!google || e.sender !== win?.webContents || e.senderFrame !== win.webContents.mainFrame)
+    throw Error('Approval unavailable')
+  google.answer(ids, allow)
+})
+app.on('before-quit', () => google?.stop())
+
 function startBots() {
+  google?.stop()
+  google = undefined
+  const route = config.googleApproval
+  const target = config.bots.find(b => b.id === route?.botId)?.transport
+  if (!DEMO && route && target?.kind === 'ssh' && target.host === route.host && target.profile === 'default') {
+    google = watchGoogle(route.host, route.owner, cards => send('google:pending', cards))
+  }
   for (const bot of config.bots) {
     const conn = new BotConnection(bot, {
       event: (e: GatewayEventEnvelope) => {

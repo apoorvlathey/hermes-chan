@@ -1,3 +1,4 @@
+import { GoogleCard, useGoogleCards } from './GoogleCard'
 import { ConnectionCard, useConnection } from './ConnectionCard'
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import ReactMarkdown, { defaultUrlTransform } from 'react-markdown'
@@ -1202,7 +1203,9 @@ export function Chat() {
   const transport = useStore(s => s.config?.bots.find(b => b.id === botId)?.transport)
   const ownerLabel = [bot?.name,transport?.kind === 'ssh' && transport.host,transport?.profile !== bot?.name && transport?.profile].filter(Boolean).join(' · ')
   const reload = thread?.mcpReload
-  const waiting = (op && !op.settled) || prompts.length > 0
+  const googleBot = useStore(s => s.config?.googleApproval?.botId)
+  const google = useGoogleCards(!!googleBot && googleBot === botId)
+  const waiting = (op && !op.settled) || prompts.length > 0 || google.length > 0
   const greeting = useMemo(() => GREETINGS[Math.floor(Math.random() * GREETINGS.length)], [key])
 
   const scroller = useRef<HTMLDivElement>(null)
@@ -1253,7 +1256,7 @@ export function Chat() {
     reading.current = null
     if (el && stick.current) el.scrollTop = el.scrollHeight
     else if (el && anchor && anchor.key === key) el.scrollTop = el.scrollHeight - anchor.bottom
-  }, [blocks, thread?.thinking, thread?.loading, prompts.length, op?.op_id, reload, key])
+  }, [blocks, thread?.thinking, thread?.loading, prompts.length, google.length, op?.op_id, reload, key])
 
   // Image thumbnails can resize cached messages after the first paint.
   useLayoutEffect(() => {
@@ -1394,6 +1397,7 @@ export function Chat() {
               </section>
             )}
             {op && <ConnectionCard key={JSON.stringify([botId,op.sid,op.op_id])} op={op} name={ownerLabel}/>}
+            {google.length > 0 && <GoogleCard cards={google} color={bot.color} />}
             {prompts.map(p => (
               <PromptCard key={p.key} prompt={p} bot={bot} />
             ))}
