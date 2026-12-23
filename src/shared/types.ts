@@ -13,7 +13,17 @@ export interface BotConfig {
   transport: Transport
 }
 
+export interface GooglePrompt {
+  id: string
+  product: 'gmail' | 'calendar'
+  tool: string
+  question: string
+  message: string
+  args: Record<string, unknown>
+}
+
 export interface AppConfig {
+  googleApproval?: { botId: string; host: string; owner: string }
   bots: BotConfig[]
   /** Session sources hidden from the Chats list unless "show routine runs" is on. */
   hiddenSources?: string[]
@@ -154,6 +164,9 @@ export type BotSettingsTab = 'connections' | 'profile' | 'soul' | 'skills' | 'to
 export interface SettingsTarget { botId: string; tab: BotSettingsTab }
 
 export interface HermesBridge {
+  googlePending(): Promise<GooglePrompt[]>
+  onGooglePending(cb: (cards: GooglePrompt[]) => void): () => void
+  googleAnswer(ids: string[], allow: boolean): Promise<void>
   manageBots(): void
   openPreferences(target?: SettingsTarget): Promise<void>
   settingsReady(): Promise<SettingsTarget | null>
