@@ -13,7 +13,7 @@ import { kanbanBoard, kanbanBoards, kanbanReply, kanbanTask } from './kanban'
 import { canvasColor, initializePreferences, openPreferences, preferences, sendToSettings } from './preferences'
 import { scanLocal, scanRemote, sshHosts } from './setup'
 import { closeTransports } from './transport'
-import { listWorkstreams } from './workstreams'
+import { listWorkstreams, resolveWorkstream } from './workstreams'
 
 /** `HERMESCHAN_DEMO=1` (pnpm demo): fake backend in the renderer, no gateway connections, and a
  *  separate userData folder so demo unread/pin state never mixes with the real app's. */
@@ -211,7 +211,7 @@ ipcMain.handle('hermes:workstreams', async (_e, botId: string) => {
   const conn = bots.get(botId)
   if (!conn) throw new Error(`unknown bot ${botId}`)
   try {
-    return await listWorkstreams(conn.bot.transport)
+    return await listWorkstreams(conn)
   } catch (err) {
     throw new Error(JSON.stringify({ message: friendlyError(err) }))
   }
@@ -226,6 +226,8 @@ const withBot = async <T>(botId: string, read: (conn: BotConnection) => Promise<
     throw new Error(JSON.stringify({ message: friendlyError(err) }))
   }
 }
+ipcMain.handle('hermes:resolve-workstream', (_e, botId: string, ref: string) =>
+  withBot(botId, c => resolveWorkstream(c, ref)))
 ipcMain.handle('hermes:history-page', (_e, botId: string, sessionId: string, cursor?: string | number) =>
   withBot(botId, c => c.historyPage(sessionId, cursor)))
 ipcMain.handle('hermes:recent-sessions', (_e, botId: string) => withBot(botId, c => c.recentSessions()))

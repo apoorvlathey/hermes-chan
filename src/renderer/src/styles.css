@@ -3547,6 +3547,42 @@ button.ghost {
   color: var(--danger);
 }
 
+.ws-action {
+  margin: 0 8px 6px 36px;
+  font: 500 12px var(--round);
+  color: var(--danger);
+  overflow-wrap: anywhere;
+}
+
+.ws-action button {
+  padding: 5px 10px;
+  border: 1px solid var(--line-2);
+  border-radius: 8px;
+  background: var(--panel);
+  font: inherit;
+  color: var(--text-2);
+  cursor: pointer;
+}
+
+.ws-action button:hover:not(:disabled) {
+  background: var(--raise);
+  color: var(--text);
+}
+
+.ws-action button:focus-visible {
+  outline: 2px solid var(--text);
+  outline-offset: 2px;
+}
+
+.ws-action button:disabled {
+  opacity: 0.65;
+  cursor: default;
+}
+
+.ws-action [role="alert"] {
+  margin-top: 5px;
+}
+
 .ws-more {
   margin: 4px 0 0 36px;
   padding: 4px 0;

@@ -79,6 +79,7 @@ export interface Workstream {
   createdAt: number
   updatedAt: number
   closedAt: number
+  canResolve?: boolean
 }
 
 /** A Hermes Kanban board on a bot's host (boards are shared by every profile on that host). */
@@ -205,6 +206,7 @@ export interface HermesBridge {
   saveFile(botId: string, filePath: string): Promise<string>
   /** The bot's workstreams from the Conduit plugin's registry ([] when it has none). */
   workstreams(botId: string): Promise<Workstream[]>
+  resolveWorkstream(botId: string, ref: string): Promise<Pick<Workstream, 'status' | 'closedAt'>>
   /** Recent conversations plus all pins, with routine runs excluded before paging. */
   recentSessions(botId: string): Promise<Record<string, any>[]>
   historyPage(botId: string, sessionId: string, cursor?: string | number): Promise<{
