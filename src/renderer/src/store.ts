@@ -170,6 +170,8 @@ interface State {
   windowFocused: boolean
   /** Each bot's workstreams (Conduit plugin), when loaded. */
   workstreams: Record<string, Workstream[]>
+  /** Pending (true) or a retryable error, keyed by bot and W ref. */
+  resolutions: Record<string, true | string | undefined>
   /** The workstreams panel on the right is open. */
   showWorkstreams: boolean
   /** Kanban boards per host (see `hostKey`), when loaded. */
@@ -275,6 +277,7 @@ let state: State = {
   search: '',
   windowFocused: document.hasFocus(),
   workstreams: {},
+  resolutions: {},
   showWorkstreams: prefs.showWorkstreams ?? true,
   kanbanBoards: {},
   kanbanFocus: null,
@@ -2009,12 +2012,45 @@ const ACTIVE_WORK = ['starting', 'running', 'needs_you', 'waiting', 'ready']
  *  leaves its status as it was (often "ready"), so `closedAt` decides whether it still needs you. */
 export const isActiveWork = (w: Workstream) => ACTIVE_WORK.includes(w.status) && !w.closedAt
 
+const workReads = new Map<string, number>()
+
+export async function resolveWorkstream(botId: string, ref: string) {
+  const key = threadKey(botId, ref)
+  const row = state.workstreams[botId]?.find(w => w.ref === ref)
+  if (!row?.canResolve || row.closedAt || state.resolutions[key] === true) return
+  set(s => ({ resolutions: { ...s.resolutions, [key]: true } }))
+  try {
+    const result = await hermes.resolveWorkstream(botId, ref)
+    set(s => ({
+      resolutions: { ...s.resolutions, [key]: undefined },
+      workstreams: {
+        ...s.workstreams,
+        [botId]: s.workstreams[botId].map(w => w.ref === ref ? { ...w, ...result, canResolve: false } : w)
+      }
+    }))
+  } catch (err) {
+    set(s => ({ resolutions: { ...s.resolutions, [key]: (err as Error).message || 'Could not resolve. Try again.' } }))
+  }
+  // A refusal can mean another client already closed it or a new run started.
+  await loadWorkstreams(botId)
+}
+
 /** Refresh a bot's workstreams. A bot without the Conduit plugin just gets an empty list; a failed
  *  read keeps whatever was shown before. */
 export async function loadWorkstreams(botId: string) {
+  // A slow poll started before a resolution must not replace its refresh.
+  const read = (workReads.get(botId) ?? 0) + 1
+  workReads.set(botId, read)
   try {
     const list = await hermes.workstreams(botId)
-    set(s => ({ workstreams: { ...s.workstreams, [botId]: list } }))
+    if (workReads.get(botId) !== read) return
+    // Both timestamps come from the bot. A real reopen updates the work after closure.
+    const previous = new Map(state.workstreams[botId]?.map(w => [w.ref, w]))
+    const rows = list.map(w => {
+      const prior = previous.get(w.ref)
+      return prior?.closedAt && !w.closedAt && w.updatedAt < prior.closedAt ? prior : w
+    })
+    set(s => ({ workstreams: { ...s.workstreams, [botId]: rows } }))
   } catch {
     /* offline or unreadable: keep the last list */
   }

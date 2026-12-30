@@ -7,6 +7,7 @@
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 
+import type { BotConnection } from './bots'
 import type { Transport, Workstream } from '../shared/types'
 import { sshBase } from './transport'
 
@@ -36,7 +37,7 @@ function script(profile: string): string {
   ].join('\n')
 }
 
-export async function listWorkstreams(t: Transport): Promise<Workstream[]> {
+async function readRegistry(t: Transport): Promise<Workstream[]> {
   const sh = script(t.profile)
   const { stdout } =
     t.kind === 'ssh'
@@ -66,4 +67,58 @@ export async function listWorkstreams(t: Transport): Promise<Workstream[]> {
       closedAt: Number(r.closed_at) || 0
     }
   })
+}
+
+const BASE = '/api/plugins/conduit_push/workstreams'
+const validRef = (ref: string) => typeof ref === 'string' && /^W[1-9]\d*$/.test(ref)
+
+function selectedProfile(conn: BotConnection) {
+  const { profile } = conn.bot.transport
+  if (typeof profile !== 'string' || !profile || profile.trim() !== profile) throw new Error('Invalid bot profile')
+  return profile
+}
+
+type NativeRow = {
+  ref: string
+  kind: string
+  status: string
+  closed: boolean
+  closed_at: number
+  manage: string[]
+}
+
+/** Keep the registry's recent history even when the dashboard lacks Conduit.
+ *  Only offer actions confirmed by this profile's current open list. */
+export async function listWorkstreams(conn: BotConnection): Promise<Workstream[]> {
+  const profile = selectedProfile(conn)
+  const rows = await readRegistry(conn.bot.transport)
+  const candidates = rows.filter(w => validRef(w.ref) && !w.closedAt && !['starting', 'running', 'needs_you'].includes(w.status))
+  if (!candidates.length) return rows
+  type List = { ok: boolean; policy: string; work: NativeRow[] }
+  const list = await conn.api<List>('GET', BASE, { profile }).catch(() => null)
+  if (list?.ok === true && list.policy !== 'off' && Array.isArray(list.work)) {
+    for (const w of candidates) {
+      w.canResolve = list.work.some(item => item?.kind === 'workstream' && item.ref === w.ref &&
+        item.status === w.status && item.closed === false && !item.closed_at &&
+        Array.isArray(item.manage) && item.manage.includes('resolve'))
+    }
+  }
+  return rows
+}
+
+export async function resolveWorkstream(conn: BotConnection, ref: string) {
+  if (!validRef(ref)) throw new Error('Invalid workstream reference')
+  const profile = selectedProfile(conn)
+  type Reply = { ok: boolean; ref: string; status: string; work: NativeRow }
+  const reply = await conn.api<Reply>('POST', `${BASE}/${ref}/resolve`, { profile }, {}).catch(err => {
+    if (/not found/i.test(err.message)) throw new Error('Conduit workstreams are unavailable on this bot.')
+    throw err
+  })
+  const w = reply?.work
+  if (reply?.ok !== true || reply.ref !== ref || w?.ref !== ref || w.kind !== 'workstream' ||
+      typeof w.status !== 'string' || !w.status || w.status !== reply.status ||
+      w.closed !== true || !Number.isFinite(w.closed_at) || w.closed_at <= 0) {
+    throw new Error('Conduit did not confirm resolution. Check the workstream and try again.')
+  }
+  return { status: w.status, closedAt: w.closed_at }
 }

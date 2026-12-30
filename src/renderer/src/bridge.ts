@@ -31,6 +31,7 @@ const live: HermesBridge = {
   readDataUrl: (botId, filePath) => w.readDataUrl(botId, filePath).catch(e => Promise.reject(revive(e))),
   saveFile: (botId, filePath) => w.saveFile(botId, filePath).catch(e => Promise.reject(revive(e))),
   workstreams: botId => w.workstreams(botId).catch(e => Promise.reject(revive(e))),
+  resolveWorkstream: (botId, ref) => w.resolveWorkstream(botId, ref).catch(e => Promise.reject(revive(e))),
   recentSessions: botId => w.recentSessions(botId).catch(e => Promise.reject(revive(e))),
   kanbanBoards: botId => w.kanbanBoards(botId).catch(e => Promise.reject(revive(e))),
   kanbanBoard: (botId, board) => w.kanbanBoard(botId, board).catch(e => Promise.reject(revive(e))),

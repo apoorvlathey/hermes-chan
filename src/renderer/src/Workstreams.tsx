@@ -3,7 +3,7 @@
 import { useEffect, useState } from 'react'
 
 import type { Workstream } from '../../shared/types'
-import { focusedKey, isActiveWork, loadWorkstreams, openBot, openSessionRef, threadKey, toggleWorkstreams, useStore } from './store'
+import { focusedKey, isActiveWork, loadWorkstreams, openBot, openSessionRef, resolveWorkstream, threadKey, toggleWorkstreams, useStore } from './store'
 
 const POLL_MS = 15_000
 const RECENT = 4
@@ -184,38 +184,65 @@ function Row({ w, botId, current }: { w: Workstream; botId: string; current: str
   const when = ago(w.closedAt || w.updatedAt || w.createdAt)
 
   return (
-    <button
-      className={`ws-row tone-${st.tone} ${selected ? 'selected' : ''}`}
-      disabled={!w.sessionId}
-      onClick={() => openSessionRef(w.sessionId, undefined, botId, w.title)}
-      title={w.lastResult || w.error || w.title}
-    >
-      <span className="ws-icon" aria-hidden>
-        <StatusIcon tone={st.tone} />
-      </span>
-      <span className="ws-body">
-        <span className="ws-name">{w.title}</span>
-        <span className="ws-meta">
-          <span className="ws-ref">{w.ref}</span>
-          <span className="ws-status">{st.label}</span>
-          {total > 0 && isActiveWork(w) && (
-            <span>
-              {doneSteps}/{total}
+    <div>
+      <button
+        className={`ws-row tone-${st.tone} ${selected ? 'selected' : ''}`}
+        disabled={!w.sessionId}
+        onClick={() => openSessionRef(w.sessionId, undefined, botId, w.title)}
+        title={w.lastResult || w.error || w.title}
+      >
+        <span className="ws-icon" aria-hidden>
+          <StatusIcon tone={st.tone} />
+        </span>
+        <span className="ws-body">
+          <span className="ws-name">{w.title}</span>
+          <span className="ws-meta">
+            <span className="ws-ref">{w.ref}</span>
+            <span className="ws-status">{st.label}</span>
+            {total > 0 && isActiveWork(w) && (
+              <span>
+                {doneSteps}/{total}
+              </span>
+            )}
+            {when && <span>{when}</span>}
+          </span>
+          {isActiveWork(w) && total > 0 && (
+            <span className="ws-steps" aria-label={`${doneSteps} of ${total} steps done`}>
+              {w.steps.map((s, i) => (
+                <span key={i} className={`ws-seg ${s.state}`} />
+              ))}
             </span>
           )}
-          {when && <span>{when}</span>}
+          {isActiveWork(w) && now && <span className="ws-now">{now.step}</span>}
+          {w.status === 'failed' && w.error && <span className="ws-now bad">{w.error}</span>}
         </span>
-        {isActiveWork(w) && total > 0 && (
-          <span className="ws-steps" aria-label={`${doneSteps} of ${total} steps done`}>
-            {w.steps.map((s, i) => (
-              <span key={i} className={`ws-seg ${s.state}`} />
-            ))}
-          </span>
-        )}
-        {isActiveWork(w) && now && <span className="ws-now">{now.step}</span>}
-        {w.status === 'failed' && w.error && <span className="ws-now bad">{w.error}</span>}
-      </span>
-    </button>
+      </button>
+      {!w.closedAt && <ResolveAction botId={botId} work={w} />}
+    </div>
+  )
+}
+
+function ResolveAction({ botId, work }: { botId: string; work: Workstream }) {
+  const resolution = useStore(s => s.resolutions[threadKey(botId, work.ref)])
+  const online = useStore(s => s.statuses[botId]?.state === 'ready')
+  if (!work.canResolve && !resolution) return null
+  const pending = resolution === true
+  const label = pending ? 'Resolving…' : 'Mark as resolved'
+  return (
+    <div className="ws-action">
+      {(work.canResolve || pending) && (
+        <button
+          type="button"
+          aria-label={`${label} · ${work.ref} ${work.title}`}
+          aria-busy={pending}
+          disabled={pending || !online}
+          onClick={() => void resolveWorkstream(botId, work.ref)}
+        >
+          {label}
+        </button>
+      )}
+      {typeof resolution === 'string' && <div role="alert">{resolution}</div>}
+    </div>
   )
 }
 

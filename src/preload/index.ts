@@ -50,6 +50,7 @@ const bridge: HermesBridge = {
   readDataUrl: (botId, filePath) => unwrap(ipcRenderer.invoke('hermes:read-data-url', botId, filePath)),
   saveFile: (botId, filePath) => unwrap(ipcRenderer.invoke('hermes:save-file', botId, filePath)),
   workstreams: botId => unwrap(ipcRenderer.invoke('hermes:workstreams', botId)),
+  resolveWorkstream: (botId, ref) => unwrap(ipcRenderer.invoke('hermes:resolve-workstream', botId, ref)),
   historyPage: (botId, sessionId, cursor) => unwrap(ipcRenderer.invoke('hermes:history-page', botId, sessionId, cursor)),
   recentSessions: botId => unwrap(ipcRenderer.invoke('hermes:recent-sessions', botId)),
   kanbanBoards: botId => unwrap(ipcRenderer.invoke('hermes:kanban-boards', botId)),
